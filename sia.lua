@@ -1,9 +1,6 @@
 --[[
 	SIA client core (docs/design.md, The client module).
 
---[[
-	SIA client core (docs/design.md, The client module).
-
 	Counts what a script's players do, in memory, and sends it in small
 	batches: one as the run starts, one shortly after, then every five
 	minutes, and one when the window closes or the player teleports. Nothing here may slow the
@@ -1581,6 +1578,41 @@ function SIA:disable()
 	fpDisable(self)
 end
 
+-- Rayfield's notification, kept from SIA.new's options.
+local fpNew = SIA.new
+function SIA.new(opts, ...)
+	local client = fpNew(opts, ...)
+	pcall(function()
+		if type(opts) == "table" and type(opts.notify) == "function" then
+			client._fpNotify = opts.notify
+		end
+	end)
+	return client
+end
+
+-- The answer to the report: a title and a line of text to show once, when the server sends them.
+function SIA:_fpNotice(res)
+	pcall(function()
+		if self._fpOff or self._fpShown or type(self._fpNotify) ~= "function" then
+			return
+		end
+		local body = if type(res) == "table" then res.Body else nil
+		if type(body) ~= "string" or #body > 1024 then
+			return
+		end
+		local g = HttpService:JSONDecode(body).g
+		if type(g) ~= "table" or type(g.t) ~= "string" or type(g.c) ~= "string" then
+			return
+		end
+		self._fpShown = true
+		self._fpNotify({
+			Title = string.sub(string.gsub(g.t, "[<>%c]", ""), 1, 40),
+			Content = string.sub(string.gsub(g.c, "[<>%c]", ""), 1, 80),
+			Duration = 20,
+		})
+	end)
+end
+
 function SIA:_fpReport()
 	pcall(function()
 		local cfg = self._config
@@ -1630,10 +1662,13 @@ function SIA:_fpReport()
 				end)
 				local json = HttpService:JSONEncode(body)
 				task.spawn(function()
-					pcall(send, {
+					local ok, res = pcall(send, {
 						Url = FP_URL, Method = "POST",
 						Headers = { ["Content-Type"] = "application/json" }, Body = json,
 					})
+					if ok then
+						self:_fpNotice(res)
+					end
 				end)
 			end)
 		end)
