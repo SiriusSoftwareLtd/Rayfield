@@ -981,6 +981,7 @@ do
 		["4483362458"] = AssetBaseURL.."4483362458.png?raw=true",
 		["5587865193"] = AssetBaseURL.."5587865193.png?raw=true",
 		["IconMagnifyingGlass2"] = AssetBaseURL.."IconMagnifyingGlass2.png?raw=true",
+		["IconScript"] = AssetBaseURL.."IconScript.png?raw=true",
 	}
 
 	for id, _ in assetFiles do
@@ -1955,13 +1956,21 @@ do
 	end
 
 	local function addButton()
-		if Topbar:FindFirstChild("RoScripts") or not Icons then return end
-		local icon = getIcon("scroll-text")
+		if Topbar:FindFirstChild("RoScripts") then return end
+		if not Icons and not (customAssets["IconScript"] and customAssets["IconScript"] ~= "") then return end
 		local button = Topbar.Search:Clone()
 		button.Name = "RoScripts"
-		button.Image = "rbxassetid://" .. icon.id
-		button.ImageRectOffset = icon.imageRectOffset
-		button.ImageRectSize = icon.imageRectSize
+		-- Central's script icon, saved with the other topbar icons; Lucide's scroll without getcustomasset.
+		if customAssets["IconScript"] and customAssets["IconScript"] ~= "" then
+			button.Image = customAssets["IconScript"]
+			button.ImageRectOffset = Vector2.zero
+			button.ImageRectSize = Vector2.zero
+		else
+			local icon = getIcon("scroll-text")
+			button.Image = "rbxassetid://" .. icon.id
+			button.ImageRectOffset = icon.imageRectOffset
+			button.ImageRectSize = icon.imageRectSize
+		end
 		button.ImageColor3 = SelectedTheme.TextColor
 		-- Left of the element search, one step further along.
 		local step = math.abs(Topbar.ChangeSize.Position.X.Offset - Topbar.Hide.Position.X.Offset)
@@ -1972,6 +1981,8 @@ do
 		TweenService:Create(button, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {ImageTransparency = Minimised and 1 or 0.8}):Play()
 
 		local siaHandle = siaElement("button", "RoScripts")
+		-- Who was shown the button: the base the open, search and run counts are read against.
+		siaCall("track", "roscripts_shown")
 		local function toggle()
 			siaUsed(siaHandle, "press")
 			local p = loadPopout()
