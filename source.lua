@@ -1134,6 +1134,7 @@ local function ChangeTheme(Theme)
 	Rayfield.Main.Topbar.ChangeSize.ImageColor3 = SelectedTheme.TextColor
 	Rayfield.Main.Topbar.Hide.ImageColor3 = SelectedTheme.TextColor
 	Rayfield.Main.Topbar.Search.ImageColor3 = SelectedTheme.TextColor
+	if Topbar:FindFirstChild('RoScripts') then Rayfield.Main.Topbar.RoScripts.ImageColor3 = SelectedTheme.TextColor end
 	if Topbar:FindFirstChild('Settings') then
 		Rayfield.Main.Topbar.Settings.ImageColor3 = SelectedTheme.TextColor
 		Rayfield.Main.Topbar.Divider.BackgroundColor3 = SelectedTheme.ElementStroke
@@ -1898,6 +1899,114 @@ local function fadeOutKeyUI(KeyMain)
 	TweenService:Create(KeyMain.NoteTitle, TweenInfo.new(0.4, Enum.EasingStyle.Exponential), {TextTransparency = 1}):Play()
 	TweenService:Create(KeyMain.NoteMessage, TweenInfo.new(0.4, Enum.EasingStyle.Exponential), {TextTransparency = 1}):Play()
 	TweenService:Create(KeyMain.Hide, TweenInfo.new(0.4, Enum.EasingStyle.Exponential), {ImageTransparency = 1}):Play()
+end
+
+-- RoScripts search: a topbar button that opens the script search popout (scriptsearch.lua,
+-- the new Sirius's search on its own, shared with Gen2), fetched at the pinned commit the first
+-- time the button is pressed. The developer turns it off with DisableScriptSearch in the window
+-- settings, the player with getgenv().RAYFIELD_SCRIPT_SEARCH = false (true turns it on).
+-- Otherwise it is an A/B: SIA's config says what share of players get it ("scripts", 0 for none),
+-- and each player has a fixed bucket from their user id, so they always or never see it.
+-- In a do block, so the main chunk gains one local (Luau allows 200 in a function).
+local startScriptSearch
+do
+	local function bucket(userId: number): number
+		local h = 0
+		for _, b in { string.byte("rs-search:" .. tostring(userId), 1, -1) } do
+			h = (h * 31 + b) % 4294967296
+		end
+		return (h % 10000) / 10000
+	end
+
+	-- "off", "on", or "ab" (decided by SIA's config)
+	local function modeFor(Settings): string
+		if Settings.DisableScriptSearch or secureMode or useStudio or requestsDisabled or not requestFunc then return "off" end
+		local ok, choice = pcall(function() return getgenv().RAYFIELD_SCRIPT_SEARCH end)
+		if ok and choice == false then return "off" end
+		if ok and choice == true then return "on" end
+		return "ab"
+	end
+
+	local popout = nil
+	local loading = false
+	local function loadPopout(): any
+		if popout or loading then return popout end
+		loading = true
+		local fetched, source = pcall((game :: any).HttpGet, game, RAYFIELD_RAW .. "scriptsearch.lua")
+		if fetched and type(source) == "string" and #source > 0 then
+			pcall(function()
+				local ScriptSearch = (loadstring(source) :: any)()
+				popout = ScriptSearch.new({
+					client = "rayfield",
+					parent = Rayfield.Parent,
+					displayOrder = Rayfield.DisplayOrder + 1,
+					notify = function(title, body)
+						pcall(function() RayfieldLibrary:Notify({ Title = title, Content = body, Duration = 5, Image = 4483362748 }) end)
+					end,
+					track = function(name) siaCall("track", name) end,
+				})
+			end)
+		end
+		loading = false
+		if not popout then
+			RayfieldLibrary:Notify({ Title = "RoScripts", Content = "Search isn't available right now.", Duration = 5, Image = 4400704299 })
+		end
+		return popout
+	end
+
+	local function addButton()
+		if Topbar:FindFirstChild("RoScripts") or not Icons then return end
+		local icon = getIcon("scroll-text")
+		local button = Topbar.Search:Clone()
+		button.Name = "RoScripts"
+		button.Image = "rbxassetid://" .. icon.id
+		button.ImageRectOffset = icon.imageRectOffset
+		button.ImageRectSize = icon.imageRectSize
+		button.ImageColor3 = SelectedTheme.TextColor
+		-- Left of the element search, one step further along.
+		local step = math.abs(Topbar.ChangeSize.Position.X.Offset - Topbar.Hide.Position.X.Offset)
+		if step == 0 then step = 30 end
+		button.Position = UDim2.new(Topbar.Search.Position.X.Scale, Topbar.Search.Position.X.Offset - step, Topbar.Search.Position.Y.Scale, Topbar.Search.Position.Y.Offset)
+		button.ImageTransparency = 1
+		button.Parent = Topbar
+		TweenService:Create(button, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {ImageTransparency = Minimised and 1 or 0.8}):Play()
+
+		local siaHandle = siaElement("button", "RoScripts")
+		local function toggle()
+			siaUsed(siaHandle, "press")
+			local p = loadPopout()
+			if p then pcall(p.toggle, p) end
+		end
+		button.MouseButton1Click:Connect(function() task.spawn(toggle) end)
+		-- The popout goes when the window does.
+		Rayfield.AncestryChanged:Connect(function(_, parent)
+			if not parent and popout then pcall(popout.destroy, popout) end
+		end)
+		pcall(function() getgenv().RAYFIELD_SCRIPT_SEARCH_OPEN = toggle end)
+	end
+
+	-- Decides whether this player gets RoScripts search, then adds the button. SIA's config
+	-- arrives a moment after the window, so this waits for it (20 s at most).
+	startScriptSearch = function(Settings)
+		local mode = modeFor(Settings)
+		if mode == "off" then return end
+		if mode == "ab" then
+			local share = nil
+			for _ = 1, 40 do
+				if siaState == "off" then return end
+				if sia and sia._config then
+					share = tonumber(sia._config.scripts)
+					break
+				end
+				task.wait(0.5)
+			end
+			local player = Players.LocalPlayer
+			if not share or share <= 0 or not player or bucket(player.UserId) >= share then return end
+		end
+		if rayfieldDestroyed then return end
+		local ok, err = pcall(addButton)
+		if not ok then warn("Rayfield | RoScripts search: " .. tostring(err)) end
+	end
 end
 
 function RayfieldLibrary:CreateWindow(Settings)
@@ -3947,6 +4056,8 @@ function RayfieldLibrary:CreateWindow(Settings)
 	end)
 
 	if not success then warn('Rayfield had an issue creating settings.') end
+
+	task.spawn(startScriptSearch, Settings)
 
 	-- Report after createSettings so loadSettings() has run and usageAnalytics reflects the user's saved preference
 	if analyticsAllowed() and loadReporter() then
