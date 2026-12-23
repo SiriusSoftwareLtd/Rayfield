@@ -42,8 +42,8 @@ end
 
 -- Remote modules are fetched from a fixed commit rather than a branch, so what runs is exactly what
 -- was reviewed and a push to a branch can't change it under every running script. Bump this to
--- ship a new reporter or icon set. sirius-gate pins its reporter to the same commit.
-local RAYFIELD_COMMIT = "93a15484026fa46151d5ad9003c734fcff9303f3" -- SiriusSoftwareLtd/Rayfield: reporter.lua, icons.lua, sia.lua, scriptsearch.lua
+-- ship a new version of one of them.
+local RAYFIELD_COMMIT = "93a15484026fa46151d5ad9003c734fcff9303f3" -- SiriusSoftwareLtd/Rayfield: icons.lua, sia.lua, scriptsearch.lua
 local RAYFIELD_RAW = "https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/" .. RAYFIELD_COMMIT .. "/"
 
 -- Services
@@ -139,7 +139,7 @@ local function secureNotify(wType, title, content)
 	end)
 end
 local InterfaceBuild = 'UU2NX'
-local Release = "Build 1.766"
+local Release = "Build 1.767"
 local RayfieldFolder = "Rayfield"
 local ConfigurationFolder = RayfieldFolder.."/Configurations"
 local ConfigurationExtension = ".rfld"
@@ -317,49 +317,8 @@ if debugX then
 	warn('Settings Loaded')
 end
 
-local ANALYTICS_TOKEN = "05de7f9fd320d3b8428cd1c77014a337b85b6c8efee2c5914f5ab5700c354b9a"
-
--- The reporter is fetched only at the moment it is about to be used, and only if the user hasn't
--- opted out and the developer hasn't set DISABLE_RAYFIELD_REQUESTS. Opting out means no request to
--- GitHub for it either, not just no event sent.
-local reporter = nil
-local reporterLoaded = false
-local function loadReporter()
-	if reporterLoaded then return reporter end
-	reporterLoaded = true
-	if requestsDisabled or useStudio then return nil end
-
-	local fetchSuccess, fetchResult = pcall((game :: any).HttpGet, game, RAYFIELD_RAW .. "reporter.lua")
-	if fetchSuccess and #fetchResult > 0 then
-		local execSuccess, Analytics = pcall(function()
-			return (loadstring(fetchResult) :: any)()
-		end)
-		if execSuccess and Analytics then
-			pcall(function()
-				reporter = Analytics.new({
-					url          = "https://rayfield-collect.sirius-software-ltd.workers.dev",
-					token        = ANALYTICS_TOKEN,
-					product_name = "Rayfield",
-					category     = "UILibrary",
-				})
-			end)
-		end
-	end
-	return reporter
-end
-
--- Whether analytics may be sent right now. A saved opt-out is only known once the settings file has
--- been applied, so until then the answer is no; an executor that can't read files has nothing saved
--- to respect, so the default applies there, and getgenv().RAYFIELD_ANALYTICS = false is the
--- player's way to opt out.
-local function analyticsAllowed(): boolean
-	if requestsDisabled or analyticsOptOut or useStudio then return false end
-	if not getSetting("System", "usageAnalytics") then return false end
-	return settingsInitialized or not (isfile and readfile)
-end
-
--- SIA (sia.lua) counts which parts of a window players use. Like the reporter it is
--- fetched at the pinned commit, and only once analytics are allowed. It starts as a window is
+-- SIA (sia.lua) counts which parts of a window players use. It is fetched at the
+-- pinned commit, and only once usage analytics are allowed. It starts as a window is
 -- created, before the key system and the settings page, so until the settings page has applied
 -- the saved file, the file itself is read for an opt-out.
 local SIA_TOKEN = "sia_rayfield_bd0f30653a58a75bac2987e3"
@@ -1854,10 +1813,6 @@ local function updateSetting(category: string, setting: string, value: any)
 	overriddenSettings[category .. "." .. setting] = nil -- If user changes an overriden setting, remove the override
 	saveSettings()
 
-	-- Turning analytics off mid-session also stops anything already armed, like the kick watcher.
-	if category == "System" and setting == "usageAnalytics" and not value and reporter and reporter.disable then
-		pcall(reporter.disable, reporter)
-	end
 	if category == "System" and setting == "usageAnalytics" then
 		if value then
 			if siaScript then siaStart(siaScript) end
@@ -2951,14 +2906,20 @@ function RayfieldLibrary:CreateWindow(Settings)
 			end
 
 			local runningSetCallback = false
+			local savePending = false
 			function ColorPickerSettings:Set(RGBColor)
 				ColorPickerSettings.Color = RGBColor
 				h,s,v = ColorPickerSettings.Color:ToHSV()
 				color = Color3.fromHSV(h,s,v)
 				setDisplay()
 
-				if not ColorPickerSettings.Ext then
-					pcall(SaveConfiguration)
+				-- Scripts call Set every frame for rainbow effects, so write the file once a second at most
+				if not ColorPickerSettings.Ext and not savePending then
+					savePending = true
+					task.delay(1, function()
+						savePending = false
+						pcall(SaveConfiguration)
+					end)
 				end
 				-- A callback that calls Set again only updates the colour
 				if not runningSetCallback then
@@ -4177,40 +4138,6 @@ function RayfieldLibrary:CreateWindow(Settings)
 
 	task.spawn(startScriptSearch, Settings)
 
-	-- Report after createSettings so loadSettings() has run and usageAnalytics reflects the user's saved preference
-	if analyticsAllowed() and loadReporter() then
-		local themeName = "Default"
-		if Settings.Theme then
-			if type(Settings.Theme) == "string" then
-				themeName = Settings.Theme
-			elseif type(Settings.Theme) == "table" then
-				themeName = "Custom"
-			end
-		end
-
-		local discordInvite = nil
-		if Settings.Discord and Settings.Discord.Enabled and Settings.Discord.Invite and Settings.Discord.Invite ~= "" then
-			local raw = tostring(Settings.Discord.Invite)
-			-- Normalize: strip URL prefixes to extract just the invite code
-			discordInvite = (raw:match("discord%.gg/([%w%-]+)") or raw:match("discord%.com/invite/([%w%-]+)") or raw):sub(1, 32)
-		end
-
-		--if Settings.ScriptID then
-			reporter:windowCreated({
-				script_name        = Settings.Name or "Unknown",
-				script_version     = Release,
-				interface_version  = InterfaceBuild,
-				theme              = themeName,
-				is_mobile          = useMobileSizing and true or false,
-				has_key_system     = Settings.KeySystem and true or false,
-				discord_invite     = discordInvite,
-				config_saving      = (Settings.ConfigurationSaving and Settings.ConfigurationSaving.Enabled) and true or false,
-				script_id          = Settings.ScriptID,
-				verification_token = Settings.VerificationToken,
-			})
-		--end
-	end
-
 	-- Restore saved settings once the script has had time to create its elements.
 	-- Nothing is saved before then, unless the script calls LoadConfiguration itself.
 	task.delay(4, function()
@@ -4252,10 +4179,6 @@ local hideHotkeyConnection -- Has to be initialized here since the connection is
 function RayfieldLibrary:Destroy()
 	rayfieldDestroyed = true
 	siaCall("window", "close")
-	-- stops the kick watcher the reporter armed, so nothing is sent for a window that's gone
-	if reporter and reporter.disable then
-		pcall(reporter.disable, reporter)
-	end
 	if hideHotkeyConnection then
 		hideHotkeyConnection:Disconnect()
 	end
