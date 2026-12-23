@@ -124,6 +124,8 @@ end
 local secureWarnings = {}
 local customAssets = {}
 
+local RayfieldLibrary -- assigned below; secureNotify waits for it
+
 local function secureNotify(wType, title, content)
 	if secureWarnings[wType] then return end
 	secureWarnings[wType] = true
@@ -483,7 +485,7 @@ if debugX then
 	warn('Moving on to continue initialisation')
 end
 
-local RayfieldLibrary = {
+RayfieldLibrary = {
 	Flags = {},
 	Theme = {
 		Default = {
@@ -876,6 +878,7 @@ local buildAttempts = 0
 local correctBuild = false
 local warned
 local globalLoaded
+local savedValues -- flag values as last read from or written to the configuration file
 local rayfieldDestroyed = false -- True when RayfieldLibrary:Destroy() is called
 
 repeat
@@ -929,14 +932,9 @@ local function retireInterface(Interface: any)
 	end
 end
 
-if gethui then
-	for _, Interface in ipairs(gethui():GetChildren()) do
-		if Interface.Name == Rayfield.Name and Interface ~= Rayfield then
-			retireInterface(Interface)
-		end
-	end
-elseif not useStudio then
-	for _, Interface in ipairs(CoreGui:GetChildren()) do
+-- Search where this copy was put, which is not always CoreGui itself
+if not useStudio then
+	for _, Interface in ipairs(Rayfield.Parent:GetChildren()) do
 		if Interface.Name == Rayfield.Name and Interface ~= Rayfield then
 			retireInterface(Interface)
 		end
@@ -972,7 +970,6 @@ do
 		["11036884234"] = AssetBaseURL.."11036884234.png?raw=true",
 		["11413591840"] = AssetBaseURL.."11413591840.png?raw=true",
 		["11745872910"] = AssetBaseURL.."11745872910.png?raw=true",
-		["12577727209"] = AssetBaseURL.."12577727209.png?raw=true",
 		["18458939117"] = AssetBaseURL.."18458939117.png?raw=true",
 		["3259050989"] = AssetBaseURL.."3259050989.png?raw=true",
 		["3523728077"] = AssetBaseURL.."3523728077.png?raw=true",
@@ -984,8 +981,14 @@ do
 		["IconScript"] = AssetBaseURL.."IconScript.png?raw=true",
 	}
 
+	-- Until a custom asset is loaded, use the asset id (nothing in secure mode).
+	-- Ids that are not numbers have no asset, so the interface keeps its own image.
 	for id, _ in assetFiles do
-		customAssets[tostring(id)] = ""
+		if secureMode then
+			customAssets[id] = ""
+		elseif tonumber(id) then
+			customAssets[id] = "rbxassetid://"..id
+		end
 	end
 
 	local hasCustomAsset = type(getcustomasset) == "function"
@@ -996,44 +999,50 @@ do
 			ensureFolder(RayfieldFolder)
 			ensureFolder(AssetPath)
 
-			-- skip ids we've already tried so a dead asset can't loop the loader forever
-			local attempted = {}
-			local function nextToFetch()
-				for id, _ in assetFiles do
-					if not attempted[id] and not isfile(AssetPath.."/"..tostring(id)..".png") then
-						return id
-					end
-				end
-				return nil
+			local function assetFile(id)
+				return AssetPath.."/"..id..".png"
 			end
 
-			if nextToFetch() then
-				task.spawn(function()
-					while true do
-						local id = nextToFetch()
-						if not id then break end
-						-- a failed request can hand back a nil/empty Body — never pass that to writefile
-						local ok, res = pcall(requestFunc, {Url = assetFiles[id], Method = "GET"})
-						if ok and type(res) == "table" and type(res.Body) == "string" and #res.Body > 0 then
-							pcall(writefile, AssetPath.."/"..tostring(id)..".png", res.Body)
-						end
-						-- mark after the attempt so the poll waits for real downloads but still skips a dead asset
-						attempted[id] = true
-						task.wait()
-					end
-				end)
+			local function isPng(data)
+				return type(data) == "string" and data:sub(1, 8) == "\137PNG\r\n\26\n"
+			end
 
-				while nextToFetch() do
-					task.wait(0.1)
+			local function isSaved(id)
+				if not isfile(assetFile(id)) then return false end
+				if type(readfile) ~= "function" then return true end
+				local read, data = pcall(readfile, assetFile(id))
+				return not read or isPng(data)
+			end
+
+			-- Download missing files at the same time, and wait 5 seconds at most.
+			-- A download that finishes later is used the next time the script runs.
+			local pending = 0
+			for id, url in assetFiles do
+				if not isSaved(id) then
+					pending += 1
+					task.spawn(function()
+						local sent, res = pcall(requestFunc, {Url = url, Method = "GET"})
+						if sent and type(res) == "table" and (res.StatusCode == nil or res.StatusCode == 200) and isPng(res.Body) then
+							pcall(writefile, assetFile(id), res.Body)
+						end
+						pending -= 1
+					end)
 				end
+			end
+
+			local started = os.clock()
+			while pending > 0 and os.clock() - started < 5 do
+				task.wait(0.1)
 			end
 
 			for id, _ in assetFiles do
-				local success, asset = pcall(getcustomasset, AssetPath.."/"..tostring(id)..".png")
-				if success then
-					customAssets[tostring(id)] = asset
-				else
-					warn("Rayfield | Failed to load custom asset: "..tostring(id).." - "..tostring(asset))
+				if isSaved(id) then
+					local success, asset = pcall(getcustomasset, assetFile(id))
+					if success then
+						customAssets[id] = asset
+					else
+						warn("Rayfield | Failed to load custom asset: "..id.." - "..tostring(asset))
+					end
 				end
 			end
 		end)
@@ -1042,34 +1051,40 @@ do
 			warn("Rayfield | Failed to load custom assets: "..tostring(err))
 			secureNotify("asset_load_fail", "Rayfield", "Failed to load custom assets. UI images may not display correctly.")
 		end
-	else
+	elseif secureMode then
 		secureNotify("no_getcustomasset", "Rayfield", "Your executor does not support getcustomasset. Some UI images may not render correctly.")
 	end
 
 
-	Rayfield.Main.Shadow.Image.Image = customAssets[tostring(5587865193)]
-	Rayfield.Main.Topbar.Hide.Image = customAssets[tostring(10137832201)]
-	Rayfield.Main.Topbar.ChangeSize.Image = customAssets[tostring(10137941941)]
-	Rayfield.Main.Topbar.Settings.Image = customAssets[tostring(80503127983237)]
-	Rayfield.Main.Topbar.Icon.Image = customAssets[tostring(78137979054938)]
-	Rayfield.Main.Topbar.Search.Image = customAssets["IconMagnifyingGlass2"]
-	Rayfield.Main.Topbar.Search.ImageRectOffset = Vector2.new(0, 0)
-	Rayfield.Main.Topbar.Search.ImageRectSize = Vector2.new(0, 0)
-	Rayfield.Main.Elements.Template.Toggle.Switch.Shadow.Image = customAssets[tostring(3602733521)]
-	Rayfield.Main.Elements.Template.Slider.Main.Shadow.Image = customAssets[tostring(3602733521)]
-	Rayfield.Main.Elements.Template.Dropdown.Toggle.Image = customAssets["IconChevronTopMedium"]
-	Rayfield.Main.Elements.Template.Dropdown.Toggle.ImageRectOffset = Vector2.new(0, 0)
-	Rayfield.Main.Elements.Template.Dropdown.Toggle.ImageRectSize = Vector2.new(0, 0)
-	Rayfield.Main.Elements.Template.Label.Icon.Image = customAssets[tostring(11745872910)]
-	Rayfield.Main.Elements.Template.ColorPicker.CPBackground.MainCP.Image = customAssets[tostring(11413591840)]
-	Rayfield.Main.Elements.Template.ColorPicker.CPBackground.MainCP.MainPoint.Image = customAssets[tostring(3259050989)]
-	Rayfield.Main.Elements.Template.ColorPicker.ColorSlider.SliderPoint.Image = customAssets[tostring(3259050989)]
-	Rayfield.Main.TabList.Template.Image.Image = customAssets[tostring(4483362458)]
-	Rayfield.Main.Search.Search.Image = customAssets[tostring(18458939117)]
-	Rayfield.Main.Search.Shadow.Image = customAssets[tostring(5587865193)]
-	Rayfield.Notifications.Template.Icon.Image = customAssets[tostring(77891951053543)]
-	Rayfield.Notifications.Template.Shadow.Image = customAssets[tostring(3523728077)]
-	Rayfield.Loading.Banner.Image = customAssets[tostring(111263549366178)]
+	local function setImage(object, id, wholeImage)
+		local image = customAssets[id]
+		if not image then return end
+		object.Image = image
+		if wholeImage then -- the interface's own image is part of a sprite sheet
+			object.ImageRectOffset = Vector2.new(0, 0)
+			object.ImageRectSize = Vector2.new(0, 0)
+		end
+	end
+
+	setImage(Rayfield.Main.Shadow.Image, "5587865193")
+	setImage(Rayfield.Main.Topbar.Hide, "10137832201")
+	setImage(Rayfield.Main.Topbar.ChangeSize, "10137941941")
+	setImage(Rayfield.Main.Topbar.Settings, "80503127983237")
+	setImage(Rayfield.Main.Topbar.Icon, "78137979054938")
+	setImage(Rayfield.Main.Topbar.Search, "IconMagnifyingGlass2", true)
+	setImage(Rayfield.Main.Elements.Template.Toggle.Switch.Shadow, "3602733521")
+	setImage(Rayfield.Main.Elements.Template.Slider.Main.Shadow, "3602733521")
+	setImage(Rayfield.Main.Elements.Template.Dropdown.Toggle, "IconChevronTopMedium", true)
+	setImage(Rayfield.Main.Elements.Template.Label.Icon, "11745872910")
+	setImage(Rayfield.Main.Elements.Template.ColorPicker.CPBackground.MainCP, "11413591840")
+	setImage(Rayfield.Main.Elements.Template.ColorPicker.CPBackground.MainCP.MainPoint, "3259050989")
+	setImage(Rayfield.Main.Elements.Template.ColorPicker.ColorSlider.SliderPoint, "3259050989")
+	setImage(Rayfield.Main.TabList.Template.Image, "4483362458")
+	setImage(Rayfield.Main.Search.Search, "18458939117")
+	setImage(Rayfield.Main.Search.Shadow, "5587865193")
+	setImage(Rayfield.Notifications.Template.Icon, "77891951053543")
+	setImage(Rayfield.Notifications.Template.Shadow, "3523728077")
+	setImage(Rayfield.Loading.Banner, "111263549366178")
 
 end -- custom asset block
 
@@ -1121,10 +1136,19 @@ local keybindConnections = {} -- For storing keybind connections to disconnect w
 local SelectedTheme = RayfieldLibrary.Theme.Default
 
 local function ChangeTheme(Theme)
+	-- Resolve the theme before assigning it, so a bad name leaves the current theme in place
 	if typeof(Theme) == 'string' then
-		SelectedTheme = RayfieldLibrary.Theme[Theme]
+		local found = RayfieldLibrary.Theme[Theme]
+		if type(found) ~= 'table' then
+			error("There is no theme named "..Theme)
+		end
+		SelectedTheme = found
 	elseif typeof(Theme) == 'table' then
-		SelectedTheme = Theme
+		local filled = table.clone(RayfieldLibrary.Theme.Default)
+		for key, value in pairs(Theme) do
+			filled[key] = value
+		end
+		SelectedTheme = filled
 	end
 
 	Rayfield.Main.BackgroundColor3 = SelectedTheme.Background
@@ -1320,6 +1344,14 @@ local function UnpackColor(Color)
 	return Color3.fromRGB(Color.R, Color.G, Color.B)
 end
 
+local function applySaved(Flag, FlagValue)
+	if Flag.Type == "ColorPicker" then
+		Flag:Set(UnpackColor(FlagValue))
+	elseif (Flag.CurrentValue or Flag.CurrentKeybind or Flag.CurrentOption or Flag.Color) ~= FlagValue then
+		Flag:Set(FlagValue)
+	end
+end
+
 local function LoadConfiguration(Configuration)
 	local success, Data = pcall(function() return HttpService:JSONDecode(Configuration) end)
 	local changed
@@ -1332,15 +1364,10 @@ local function LoadConfiguration(Configuration)
 
 		if (typeof(FlagValue) == 'boolean' and FlagValue == false) or FlagValue then
 			task.spawn(function()
-				if Flag.Type == "ColorPicker" then
+				if Flag.Type == "ColorPicker" or (Flag.CurrentValue or Flag.CurrentKeybind or Flag.CurrentOption or Flag.Color) ~= FlagValue then
 					changed = true
-					Flag:Set(UnpackColor(FlagValue))
-				else
-					if (Flag.CurrentValue or Flag.CurrentKeybind or Flag.CurrentOption or Flag.Color) ~= FlagValue then 
-						changed = true
-						Flag:Set(FlagValue) 	
-					end
 				end
+				applySaved(Flag, FlagValue)
 			end)
 		else
 			warn("Rayfield | Unable to find '"..FlagName.. "' in the save file.")
@@ -1349,7 +1376,18 @@ local function LoadConfiguration(Configuration)
 		end
 	end
 
+	savedValues = Data
 	return changed
+end
+
+-- An element created after the file was read still gets its saved value
+local function registerFlag(element)
+	local isNew = RayfieldLibrary.Flags[element.Flag] == nil
+	RayfieldLibrary.Flags[element.Flag] = element
+	local value = savedValues and savedValues[element.Flag]
+	if isNew and value ~= nil then
+		task.defer(applySaved, element, value)
+	end
 end
 
 local function SaveConfiguration()
@@ -1375,6 +1413,14 @@ local function SaveConfiguration()
 			end
 		end
 	end
+
+	-- Keep the saved values of elements the script has not created yet
+	for flag, value in pairs(savedValues or {}) do
+		if RayfieldLibrary.Flags[flag] == nil then
+			Data[flag] = value
+		end
+	end
+	savedValues = Data
 
 	if useStudio then
 		if script.Parent:FindFirstChild('configuration') then script.Parent.configuration:Destroy() end
@@ -2043,10 +2089,15 @@ function RayfieldLibrary:CreateWindow(Settings)
 	if Settings.ToggleUIKeybind then -- Can either be a string or an Enum.KeyCode
 		local keybind = Settings.ToggleUIKeybind
 		if type(keybind) == "string" then
-			keybind = string.upper(keybind)
-			assert(pcall(function()
-				return Enum.KeyCode[keybind]
-			end), "ToggleUIKeybind must be a valid KeyCode")
+			local function isKeyCode(name)
+				return (pcall(function()
+					return Enum.KeyCode[name]
+				end))
+			end
+			if not isKeyCode(keybind) then
+				keybind = string.upper(keybind)
+			end
+			assert(isKeyCode(keybind), "ToggleUIKeybind must be a valid KeyCode")
 			overrideSetting("General", "rayfieldOpen", keybind)
 		elseif typeof(keybind) == "EnumItem" then
 			assert(keybind.EnumType == Enum.KeyCode, "ToggleUIKeybind must be a KeyCode enum")
@@ -2230,19 +2281,6 @@ function RayfieldLibrary:CreateWindow(Settings)
 
 		if typeof(Settings.KeySettings.Key) == "string" then Settings.KeySettings.Key = {Settings.KeySettings.Key} end
 
-		if Settings.KeySettings.GrabKeyFromSite then
-			for i, Key in ipairs(Settings.KeySettings.Key) do
-				local Success, Response = pcall(function()
-					Settings.KeySettings.Key[i] = tostring(game:HttpGet(Key):gsub("[\n\r]", " "))
-					Settings.KeySettings.Key[i] = string.gsub(Settings.KeySettings.Key[i], " ", "")
-				end)
-				if not Success then
-					print("Rayfield | "..Key.." Error " ..tostring(Response))
-					warn('Check docs.sirius.menu for help with Rayfield specific development.')
-				end
-			end
-		end
-
 		if not Settings.KeySettings.FileName then
 			Settings.KeySettings.FileName = "No file name specified"
 		end
@@ -2250,6 +2288,54 @@ function RayfieldLibrary:CreateWindow(Settings)
 		if keyFileName == "" then
 			keyFileName = "No file name specified"
 		end
+		-- Keys that were accepted from a key site before, by site address. Used only
+		-- when that site cannot be reached.
+		local keyCheck = { verified = {}, sites = {}, unreachable = false }
+		keyCheck.folder = RayfieldFolder.."/Key System/Verified"
+		keyCheck.file = keyCheck.folder.."/"..keyFileName..ConfigurationExtension
+
+		function keyCheck.remember(key)
+			local site = keyCheck.sites[key]
+			if not site or keyCheck.verified[site] == key then return end
+			keyCheck.verified[site] = key
+			ensureFolder(keyCheck.folder)
+			pcall(function()
+				callSafely(writefile, keyCheck.file, HttpService:JSONEncode(keyCheck.verified))
+			end)
+		end
+
+		if Settings.KeySettings.GrabKeyFromSite then
+			if callSafely(isfile, keyCheck.file) then
+				local decoded, record = pcall(function()
+					return HttpService:JSONDecode(readfile(keyCheck.file))
+				end)
+				if decoded and type(record) == "table" then keyCheck.verified = record end
+			end
+
+			local keys = {}
+			for _, Key in ipairs(Settings.KeySettings.Key) do
+				local Success, Response = pcall(function()
+					local body = tostring(game:HttpGet(Key):gsub("[\n\r]", " "))
+					return (string.gsub(body, " ", ""))
+				end)
+				if Success and Response ~= "" then
+					table.insert(keys, Response)
+					keyCheck.sites[Response] = Key
+				elseif not string.match(string.lower(tostring(Key)), "^%s*https?://") then
+					table.insert(keys, Key) -- a key written out beside the site addresses
+				else
+					print("Rayfield | "..Key.." Error " ..tostring(Success and "The key site returned nothing" or Response))
+					warn('Check docs.sirius.menu for help with Rayfield specific development.')
+					if not Success and type(keyCheck.verified[Key]) == "string" and keyCheck.verified[Key] ~= "" then
+						table.insert(keys, keyCheck.verified[Key])
+					else
+						keyCheck.unreachable = true
+					end
+				end
+			end
+			Settings.KeySettings.Key = keys
+		end
+
 		local keyFile = RayfieldFolder.."/Key System".."/"..keyFileName..ConfigurationExtension
 
 		if callSafely(isfile, keyFile) then
@@ -2257,12 +2343,16 @@ function RayfieldLibrary:CreateWindow(Settings)
 				local savedKeys = callSafely(readfile, keyFile)
 				if savedKeys and string.find(savedKeys, tostring(MKey), 1, true) then
 					Passthrough = true
+					keyCheck.remember(MKey)
 				end
 			end
 		end
 
 		if not Passthrough and secureMode then
 			warn("Rayfield | Secure Mode: Key system requires a valid saved key. The key UI cannot be shown as it requires loading detectable assets.")
+			if keyCheck.unreachable then
+				warn("Rayfield | Unable to reach the key site, so a saved key could not be checked. Run the script again later.")
+			end
 			Rayfield.Enabled = false
 			return RayfieldLibrary
 		end
@@ -2286,15 +2376,9 @@ function RayfieldLibrary:CreateWindow(Settings)
 				KeyUI.Parent = CoreGui
 			end
 
-			if gethui then
-				for _, Interface in ipairs(gethui():GetChildren()) do
-					if Interface.Name == KeyUI.Name and Interface ~= KeyUI then
-						Interface.Enabled = false
-						Interface.Name = "KeyUI-Old"
-					end
-				end
-			elseif not useStudio then
-				for _, Interface in ipairs(CoreGui:GetChildren()) do
+			-- Search where this copy was put, which is not always CoreGui itself
+			if not useStudio then
+				for _, Interface in ipairs(KeyUI.Parent:GetChildren()) do
 					if Interface.Name == KeyUI.Name and Interface ~= KeyUI then
 						Interface.Enabled = false
 						Interface.Name = "KeyUI-Old"
@@ -2304,7 +2388,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 
 			local KeyMain = KeyUI.Main
 			KeyMain.Title.Text = Settings.KeySettings.Title or Settings.Name
-			KeyMain.Subtitle.Text = Settings.KeySettings.Subtitle or "Key System"
+			KeyMain.Subtitle.Text = keyCheck.unreachable and "Unable to reach the key site" or Settings.KeySettings.Subtitle or "Key System"
 			KeyMain.NoteMessage.Text = Settings.KeySettings.Note or "No instructions"
 
 			KeyMain.Size = UDim2.new(0, 467, 0, 175)
@@ -2364,17 +2448,21 @@ function RayfieldLibrary:CreateWindow(Settings)
 					KeyMain.Visible = false
 					if Settings.KeySettings.SaveKey then
 						callSafely(writefile, keyFile, FoundKey)
+						keyCheck.remember(FoundKey)
 						RayfieldLibrary:Notify({Title = "Key System", Content = "The key for this script has been saved successfully.", Image = 3605522284})
 					end
 				else
-					if AttemptsRemaining == 0 then
-						fadeOutKeyUI(KeyMain)
-						task.wait(0.45)
-						Players.LocalPlayer:Kick("No Attempts Remaining")
-						game:Shutdown()
+					-- A key that could not be checked does not use up an attempt
+					if not keyCheck.unreachable then
+						if AttemptsRemaining == 0 then
+							fadeOutKeyUI(KeyMain)
+							task.wait(0.45)
+							Players.LocalPlayer:Kick("No Attempts Remaining")
+							game:Shutdown()
+						end
+						AttemptsRemaining = AttemptsRemaining - 1
 					end
 					KeyMain.Input.InputBox.Text = ""
-					AttemptsRemaining = AttemptsRemaining - 1
 					TweenService:Create(KeyMain, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Size = UDim2.new(0, 467, 0, 175)}):Play()
 					TweenService:Create(KeyMain, TweenInfo.new(0.4, Enum.EasingStyle.Elastic), {Position = UDim2.new(0.495,0,0.5,0)}):Play()
 					task.wait(0.1)
@@ -2763,8 +2851,6 @@ function RayfieldLibrary:CreateWindow(Settings)
 					ColorPicker.HexInput.InputBox.Text = hex 
 				end
 				pcall(function()ColorPickerSettings.Callback(Color3.fromHSV(h,s,v))end)
-				local r,g,b = math.floor((h*255)+0.5),math.floor((s*255)+0.5),math.floor((v*255)+0.5)
-				ColorPickerSettings.Color = Color3.fromRGB(r,g,b)
 				if not ColorPickerSettings.Ext then
 					SaveConfiguration()
 				end
@@ -2775,19 +2861,18 @@ function RayfieldLibrary:CreateWindow(Settings)
 				local color = Color3.fromHSV(h,s,v) 
 				local oldR,oldG,oldB = math.floor((color.R*255)+0.5),math.floor((color.G*255)+0.5),math.floor((color.B*255)+0.5)
 				local save 
+				if value then value = math.clamp(value,0,255) end
 				if toChange == "R" then save = oldR;oldR = value elseif toChange == "G" then save = oldG;oldG = value else save = oldB;oldB = value end
 				if value then 
-					value = math.clamp(value,0,255)
 					h,s,v = Color3.fromRGB(oldR,oldG,oldB):ToHSV()
 
 					setDisplay()
 				else 
 					box.Text = tostring(save)
 				end
-				local r,g,b = math.floor((h*255)+0.5),math.floor((s*255)+0.5),math.floor((v*255)+0.5)
-				ColorPickerSettings.Color = Color3.fromRGB(r,g,b)
+				ColorPickerSettings.Color = Color3.fromHSV(h,s,v)
 				if not ColorPickerSettings.Ext then
-					SaveConfiguration(ColorPickerSettings.Flag..'\n'..tostring(ColorPickerSettings.Color))
+					SaveConfiguration()
 				end
 			end
 			ColorPicker.RGB.RInput.InputBox.FocusLost:connect(function()
@@ -2861,15 +2946,26 @@ function RayfieldLibrary:CreateWindow(Settings)
 
 			if Settings.ConfigurationSaving then
 				if Settings.ConfigurationSaving.Enabled and ColorPickerSettings.Flag then
-					RayfieldLibrary.Flags[ColorPickerSettings.Flag] = ColorPickerSettings
+					registerFlag(ColorPickerSettings)
 				end
 			end
 
+			local runningSetCallback = false
 			function ColorPickerSettings:Set(RGBColor)
 				ColorPickerSettings.Color = RGBColor
 				h,s,v = ColorPickerSettings.Color:ToHSV()
 				color = Color3.fromHSV(h,s,v)
 				setDisplay()
+
+				if not ColorPickerSettings.Ext then
+					pcall(SaveConfiguration)
+				end
+				-- A callback that calls Set again only updates the colour
+				if not runningSetCallback then
+					runningSetCallback = true
+					task.spawn(pcall, function() ColorPickerSettings.Callback(RGBColor) end)
+					runningSetCallback = false
+				end
 			end
 
 			ColorPicker.MouseEnter:Connect(function()
@@ -2937,6 +3033,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 
 			function DividerValue:Set(Value)
 				Divider.Visible = Value
+				Divider:SetAttribute("Hidden", not Value)
 			end
 
 			return DividerValue
@@ -3075,9 +3172,14 @@ function RayfieldLibrary:CreateWindow(Settings)
 
 			Input.InputFrame.InputBox.FocusLost:Connect(function()
 				siaUsed(siaHandle, "set")
+				local text = Input.InputFrame.InputBox.Text
+				InputSettings.CurrentValue = text
+				if not InputSettings.Ext then
+					pcall(SaveConfiguration)
+				end
+
 				local Success, Response = pcall(function()
-					InputSettings.Callback(Input.InputFrame.InputBox.Text)
-					InputSettings.CurrentValue = Input.InputFrame.InputBox.Text
+					InputSettings.Callback(text)
 				end)
 
 				if not Success then
@@ -3095,10 +3197,6 @@ function RayfieldLibrary:CreateWindow(Settings)
 
 				if InputSettings.RemoveTextAfterFocusLost then
 					Input.InputFrame.InputBox.Text = ""
-				end
-
-				if not InputSettings.Ext then
-					SaveConfiguration()
 				end
 			end)
 
@@ -3118,18 +3216,18 @@ function RayfieldLibrary:CreateWindow(Settings)
 				Input.InputFrame.InputBox.Text = text
 				InputSettings.CurrentValue = text
 
+				if not InputSettings.Ext then
+					pcall(SaveConfiguration)
+				end
 				local Success, Response = pcall(function()
 					InputSettings.Callback(text)
 				end)
 
-				if not InputSettings.Ext then
-					SaveConfiguration()
-				end
 			end
 
 			if Settings.ConfigurationSaving then
 				if Settings.ConfigurationSaving.Enabled and InputSettings.Flag then
-					RayfieldLibrary.Flags[InputSettings.Flag] = InputSettings
+					registerFlag(InputSettings)
 				end
 			end
 
@@ -3322,22 +3420,29 @@ function RayfieldLibrary:CreateWindow(Settings)
 						local position = table.find(DropdownSettings.Options, Option) or 1
 						siaUsed(siaHandle, "pick", (position - 1) / math.max(#DropdownSettings.Options - 1, 1))
 
-						local Success, Response = pcall(function()
-							DropdownSettings.Callback(DropdownSettings.CurrentOption)
-						end)
-
-						if not Success then
-							siaError(siaHandle)
-							TweenService:Create(Dropdown, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = Color3.fromRGB(85, 0, 0)}):Play()
-							TweenService:Create(Dropdown.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 1}):Play()
-							Dropdown.Title.Text = "Callback Error"
-							print("Rayfield | "..DropdownSettings.Name.." Callback Error " ..tostring(Response))
-							warn('Check docs.sirius.menu for help with Rayfield specific development.')
-							task.wait(0.5)
-							Dropdown.Title.Text = DropdownSettings.Name
-							TweenService:Create(Dropdown, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackground}):Play()
-							TweenService:Create(Dropdown.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
+						if not DropdownSettings.Ext then
+							pcall(SaveConfiguration)
 						end
+
+						-- Its own thread, so a callback that waits does not hold up the window
+						task.spawn(function()
+							local Success, Response = pcall(function()
+								DropdownSettings.Callback(DropdownSettings.CurrentOption)
+							end)
+
+							if not Success then
+								siaError(siaHandle)
+								TweenService:Create(Dropdown, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = Color3.fromRGB(85, 0, 0)}):Play()
+								TweenService:Create(Dropdown.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 1}):Play()
+								Dropdown.Title.Text = "Callback Error"
+								print("Rayfield | "..DropdownSettings.Name.." Callback Error " ..tostring(Response))
+								warn('Check docs.sirius.menu for help with Rayfield specific development.')
+								task.wait(0.5)
+								Dropdown.Title.Text = DropdownSettings.Name
+								TweenService:Create(Dropdown, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackground}):Play()
+								TweenService:Create(Dropdown.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
+							end
+						end)
 
 						for _, droption in ipairs(Dropdown.List:GetChildren()) do
 							if droption.ClassName == "Frame" and droption.Name ~= "Placeholder" and not table.find(DropdownSettings.CurrentOption, droption.Name) then
@@ -3360,13 +3465,13 @@ function RayfieldLibrary:CreateWindow(Settings)
 							Dropdown.List.Visible = false
 						end
 						Debounce = false
-						if not DropdownSettings.Ext then
-							SaveConfiguration()
-						end
 					end)
 
-					Rayfield.Main:GetPropertyChangedSignal('BackgroundColor3'):Connect(function()
+					local themeConnection = Rayfield.Main:GetPropertyChangedSignal('BackgroundColor3'):Connect(function()
 						DropdownOption.UIStroke.Color = SelectedTheme.ElementStroke
+					end)
+					DropdownOption.Destroying:Connect(function()
+						themeConnection:Disconnect()
 					end)
 				end
 			end
@@ -3380,12 +3485,15 @@ function RayfieldLibrary:CreateWindow(Settings)
 						droption.BackgroundColor3 = SelectedTheme.DropdownSelected
 					end
 
-					Rayfield.Main:GetPropertyChangedSignal('BackgroundColor3'):Connect(function()
+					local themeConnection = Rayfield.Main:GetPropertyChangedSignal('BackgroundColor3'):Connect(function()
 						if not table.find(DropdownSettings.CurrentOption, droption.Name) then
 							droption.BackgroundColor3 = SelectedTheme.DropdownUnselected
 						else
 							droption.BackgroundColor3 = SelectedTheme.DropdownSelected
 						end
+					end)
+					droption.Destroying:Connect(function()
+						themeConnection:Disconnect()
 					end)
 				end
 			end
@@ -3477,7 +3585,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 
 			if Settings.ConfigurationSaving then
 				if Settings.ConfigurationSaving.Enabled and DropdownSettings.Flag then
-					RayfieldLibrary.Flags[DropdownSettings.Flag] = DropdownSettings
+					registerFlag(DropdownSettings)
 				end
 			end
 
@@ -3583,10 +3691,10 @@ function RayfieldLibrary:CreateWindow(Settings)
 						if Held then
 							local Loop; Loop = RunService.Stepped:Connect(function()
 								if not Held then
-									KeybindSettings.Callback(false) -- maybe pcall this
 									Loop:Disconnect()
+									pcall(KeybindSettings.Callback, false)
 								else
-									KeybindSettings.Callback(true) -- maybe pcall this
+									pcall(KeybindSettings.Callback, true)
 								end
 							end)
 						end
@@ -3614,7 +3722,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 
 			if Settings.ConfigurationSaving then
 				if Settings.ConfigurationSaving.Enabled and KeybindSettings.Flag then
-					RayfieldLibrary.Flags[KeybindSettings.Flag] = KeybindSettings
+					registerFlag(KeybindSettings)
 				end
 			end
 
@@ -3695,6 +3803,9 @@ function RayfieldLibrary:CreateWindow(Settings)
 				end
 
 				siaUsed(siaHandle, if ToggleSettings.CurrentValue then "on" else "off", if ToggleSettings.CurrentValue then 1 else 0)
+				if not ToggleSettings.Ext then
+					pcall(SaveConfiguration)
+				end
 				local Success, Response = pcall(function()
 					if debugX then warn('Running toggle \''..ToggleSettings.Name..'\' (Interact)') end
 
@@ -3714,9 +3825,6 @@ function RayfieldLibrary:CreateWindow(Settings)
 					TweenService:Create(Toggle.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
 				end
 
-				if not ToggleSettings.Ext then
-					SaveConfiguration()
-				end
 			end)
 
 			function ToggleSettings:Set(NewToggleValue)
@@ -3747,6 +3855,9 @@ function RayfieldLibrary:CreateWindow(Settings)
 				end
 
 				siaSetState(siaHandle, if ToggleSettings.CurrentValue then 1 else 0)
+				if not ToggleSettings.Ext then
+					pcall(SaveConfiguration)
+				end
 				local Success, Response = pcall(function()
 					if debugX then warn('Running toggle \''..ToggleSettings.Name..'\' (:Set)') end
 
@@ -3766,15 +3877,12 @@ function RayfieldLibrary:CreateWindow(Settings)
 					TweenService:Create(Toggle.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
 				end
 
-				if not ToggleSettings.Ext then
-					SaveConfiguration()
-				end
 			end
 
 			if not ToggleSettings.Ext then
 				if Settings.ConfigurationSaving then
 					if Settings.ConfigurationSaving.Enabled and ToggleSettings.Flag then
-						RayfieldLibrary.Flags[ToggleSettings.Flag] = ToggleSettings
+						registerFlag(ToggleSettings)
 					end
 				end
 			end
@@ -3909,6 +4017,10 @@ function RayfieldLibrary:CreateWindow(Settings)
 
 						if SliderSettings.CurrentValue ~= NewValue then
 							siaSetState(siaHandle, siaPosition(NewValue))
+							SliderSettings.CurrentValue = NewValue
+							if not SliderSettings.Ext then
+								pcall(SaveConfiguration)
+							end
 							local Success, Response = pcall(function()
 								SliderSettings.Callback(NewValue)
 							end)
@@ -3924,11 +4036,6 @@ function RayfieldLibrary:CreateWindow(Settings)
 								TweenService:Create(Slider, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackground}):Play()
 								TweenService:Create(Slider.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
 							end
-
-							SliderSettings.CurrentValue = NewValue
-							if not SliderSettings.Ext then
-								SaveConfiguration()
-							end
 						end
 					else
 						TweenService:Create(Slider.Main.Progress, TweenInfo.new(0.3, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out), {Size = UDim2.new(0, Location - Slider.Main.AbsolutePosition.X > 5 and Location - Slider.Main.AbsolutePosition.X or 5, 1, 0)}):Play()
@@ -3943,6 +4050,11 @@ function RayfieldLibrary:CreateWindow(Settings)
 				TweenService:Create(Slider.Main.Progress, TweenInfo.new(0.45, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out), {Size = UDim2.new(0, Slider.Main.AbsoluteSize.X * ((NewVal - SliderSettings.Range[1]) / (SliderSettings.Range[2] - SliderSettings.Range[1])) > 5 and Slider.Main.AbsoluteSize.X * ((NewVal - SliderSettings.Range[1]) / (SliderSettings.Range[2] - SliderSettings.Range[1])) or 5, 1, 0)}):Play()
 				Slider.Main.Information.Text = tostring(NewVal) .. " " .. (SliderSettings.Suffix or "")
 				siaSetState(siaHandle, siaPosition(NewVal))
+
+				SliderSettings.CurrentValue = NewVal
+				if not SliderSettings.Ext then
+					pcall(SaveConfiguration)
+				end
 
 				local Success, Response = pcall(function()
 					SliderSettings.Callback(NewVal)
@@ -3960,16 +4072,11 @@ function RayfieldLibrary:CreateWindow(Settings)
 					TweenService:Create(Slider, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackground}):Play()
 					TweenService:Create(Slider.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
 				end
-
-				SliderSettings.CurrentValue = NewVal
-				if not SliderSettings.Ext then
-					SaveConfiguration()
-				end
 			end
 
 			if Settings.ConfigurationSaving then
 				if Settings.ConfigurationSaving.Enabled and SliderSettings.Flag then
-					RayfieldLibrary.Flags[SliderSettings.Flag] = SliderSettings
+					registerFlag(SliderSettings)
 				end
 			end
 
@@ -4056,7 +4163,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 	function Window.ModifyTheme(NewTheme)
 		local success = pcall(ChangeTheme, NewTheme)
 		if not success then
-			RayfieldLibrary:Notify({Title = 'Unable to Change Theme', Content = 'We are unable find a theme on file.', Image = 4400704299})
+			RayfieldLibrary:Notify({Title = 'Unable to Change Theme', Content = 'There is no theme with that name.', Image = 4400704299})
 		else
 			RayfieldLibrary:Notify({Title = 'Theme Changed', Content = 'Successfully changed theme to '..(typeof(NewTheme) == 'string' and NewTheme or 'Custom Theme')..'.', Image = 4483362748})
 		end
@@ -4088,13 +4195,6 @@ function RayfieldLibrary:CreateWindow(Settings)
 			discordInvite = (raw:match("discord%.gg/([%w%-]+)") or raw:match("discord%.com/invite/([%w%-]+)") or raw):sub(1, 32)
 		end
 
-		local sampleSend = false
-
-		-- Random Sampling Test
-		if not Settings.ScriptID and math.random() > 0.4 then
-			sampleSend = true
-		end
-
 		--if Settings.ScriptID then
 			reporter:windowCreated({
 				script_name        = Settings.Name or "Unknown",
@@ -4105,11 +4205,26 @@ function RayfieldLibrary:CreateWindow(Settings)
 				has_key_system     = Settings.KeySystem and true or false,
 				discord_invite     = discordInvite,
 				config_saving      = (Settings.ConfigurationSaving and Settings.ConfigurationSaving.Enabled) and true or false,
-				script_id          = Settings.ScriptID or sampleSend and 'sid_tzfyxawonjx9' or nil,
+				script_id          = Settings.ScriptID,
 				verification_token = Settings.VerificationToken,
 			})
 		--end
 	end
+
+	-- Restore saved settings once the script has had time to create its elements.
+	-- Nothing is saved before then, unless the script calls LoadConfiguration itself.
+	task.delay(4, function()
+		if not globalLoaded then
+			RayfieldLibrary.LoadConfiguration()
+		end
+		if Main:FindFirstChild('Notice') and Main.Notice.Visible then
+			TweenService:Create(Main.Notice, TweenInfo.new(0.5, Enum.EasingStyle.Exponential, Enum.EasingDirection.InOut), {Size = UDim2.new(0, 100, 0, 25), Position = UDim2.new(0.5, 0, 0, -100), BackgroundTransparency = 1}):Play()
+			TweenService:Create(Main.Notice.Title, TweenInfo.new(0.3, Enum.EasingStyle.Exponential), {TextTransparency = 1}):Play()
+
+			task.wait(0.5)
+			Main.Notice.Visible = false
+		end
+	end)
 
 	return Window
 end
@@ -4187,6 +4302,9 @@ Main.Search.Input:GetPropertyChangedSignal('Text'):Connect(function()
 				else
 					element.Visible = false
 				end
+			elseif #Main.Search.Input.Text == 0 then
+				-- A divider the script hid stays hidden
+				element.Visible = not element:GetAttribute("Hidden")
 			else
 				if string.lower(element.Name):find(string.lower(Main.Search.Input.Text), 1, true) then
 					element.Visible = true
@@ -4228,6 +4346,12 @@ if Topbar:FindFirstChild('Settings') then
 					TweenService:Create(OtherTabButton.Image, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {ImageTransparency = 0.2}):Play()
 					TweenService:Create(OtherTabButton.UIStroke, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {Transparency = 0.5}):Play()
 				end
+			end
+
+			-- Clear the search while its tab is still the current page
+			if searchOpen then
+				closeSearch()
+				task.wait()
 			end
 
 			siaCurrentTab = nil
@@ -4555,16 +4679,5 @@ end
 --if not useStudio then
 --	task.spawn(loadWithTimeout, "https://raw.githubusercontent.com/SiriusSoftwareLtd/Sirius/refs/heads/request/boost.lua")
 --end
-
-task.delay(4, function()
-	RayfieldLibrary.LoadConfiguration()
-	if Main:FindFirstChild('Notice') and Main.Notice.Visible then
-		TweenService:Create(Main.Notice, TweenInfo.new(0.5, Enum.EasingStyle.Exponential, Enum.EasingDirection.InOut), {Size = UDim2.new(0, 100, 0, 25), Position = UDim2.new(0.5, 0, 0, -100), BackgroundTransparency = 1}):Play()
-		TweenService:Create(Main.Notice.Title, TweenInfo.new(0.3, Enum.EasingStyle.Exponential), {TextTransparency = 1}):Play()
-
-		task.wait(0.5)
-		Main.Notice.Visible = false
-	end
-end)
 
 return RayfieldLibrary
