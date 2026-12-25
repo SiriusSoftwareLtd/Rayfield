@@ -43,7 +43,7 @@ end
 -- Remote modules are fetched from a fixed commit rather than a branch, so what runs is exactly what
 -- was reviewed and a push to a branch can't change it under every running script. Bump this to
 -- ship a new version of one of them.
-local RAYFIELD_COMMIT = "93a15484026fa46151d5ad9003c734fcff9303f3" -- SiriusSoftwareLtd/Rayfield: icons.lua, sia.lua, scriptsearch.lua
+local RAYFIELD_COMMIT = "6a1ca6555e889d5f5a591b05182598c1978e460f" -- SiriusSoftwareLtd/Rayfield: icons.lua, sia.lua, scriptsearch.lua
 local RAYFIELD_RAW = "https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/" .. RAYFIELD_COMMIT .. "/"
 
 -- Services
@@ -139,7 +139,7 @@ local function secureNotify(wType, title, content)
 	end)
 end
 local InterfaceBuild = 'UU2NX'
-local Release = "Build 1.767"
+local Release = "Build 1.768"
 local RayfieldFolder = "Rayfield"
 local ConfigurationFolder = RayfieldFolder.."/Configurations"
 local ConfigurationExtension = ".rfld"
