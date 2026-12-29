@@ -1303,6 +1303,8 @@ end
 -- Settings or with getgenv().RAYFIELD_TRANSLATE = false (true turns it on, "es" picks a language).
 -- Otherwise it is an A/B: SIA's config says what share of players get it ("lang", 0 for none) and
 -- in which languages ("langs"). SIA's worker works out the same bucket (sia worker/src/lang.ts).
+-- With "langMenus" on, those players also get their script's own pack, made by SIA from the menu's
+-- labels (sia worker/src/menus.ts): one request to SIA, at most once a day for a script.
 local Lang = {}
 do
 	local PACKS = { es = "es", ["es-es"] = "es", ["es-mx"] = "es", ["pt-br"] = "pt-br" }
@@ -1310,6 +1312,7 @@ do
 
 	local language = nil -- the player's pack, nil when there is none
 	local pack = nil -- set once the pack is here and this player gets it
+	local own = {} -- the script's own pack: label, digits as # -> its words
 	local on = false
 	local entries = {} -- label -> { property, source, shown, after }
 	local refreshers = {}
@@ -1338,6 +1341,61 @@ do
 		return true
 	end
 
+	local function isLetter(c: number): boolean
+		return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or not (c < 0xC0 or c == 0xD7 or c == 0xF7
+			or (c >= 0x2000 and c < 0x2C00) or (c >= 0x3000 and c < 0x3040) or (c >= 0xE000 and c < 0xF900)
+			or (c >= 0xFE00 and c < 0xFE10) or c >= 0x1F000)
+	end
+
+	-- A label (digits as #) apart from the emoji, punctuation and loose numbers round it. The same
+	-- sum as core() in SIA's worker/src/menutext.ts, which makes the pack's keys with it.
+	local function split(text: string): (string?, string, string)
+		local at, code = {}, {}
+		for i, c in utf8.codes(text) do
+			table.insert(at, i)
+			table.insert(code, c)
+		end
+		local n = #code
+		table.insert(at, #text + 1)
+		local a, b = 1, n
+		while a <= n and not isLetter(code[a]) do a += 1 end
+		if a > n then return nil, "", "" end
+		while not isLetter(code[b]) do b -= 1 end
+		local function number(i)
+			return code[i] == 35 or ((code[i] == 46 or code[i] == 44) and code[i - 1] == 35 and code[i + 1] == 35)
+		end
+		while a > 1 and number(a - 1) do a -= 1 end
+		while b < n and number(b + 1) do b += 1 end
+		for _, pair in { { 40, 41 }, { 91, 93 } } do
+			local depth, least = 0, 0
+			for i = a, b do
+				if code[i] == pair[1] then
+					depth += 1
+				elseif code[i] == pair[2] then
+					depth -= 1
+					least = math.min(least, depth)
+				end
+			end
+			if depth - least > 0 and code[b + 1] == pair[2] then b += 1 end
+			if least < 0 and code[a - 1] == pair[1] then a -= 1 end
+		end
+		return string.sub(text, 1, at[a] - 1), string.sub(text, at[a], at[b + 1] - 1), string.sub(text, at[b + 1])
+	end
+
+	-- A window title's name in SIA: the hash SIA's client uses for its ids.
+	local function titleKey(title: string): string
+		local text = string.gsub(string.gsub(title, "%c", " "), "^ +", "")
+		text = string.gsub(string.gsub(string.sub(text, 1, 80), "%d+", "#"), "%s+", " ")
+		text = string.lower((string.gsub(string.gsub(text, "^ ", ""), " $", "")))
+		local function sum(h: number): number
+			for i = 1, #text do
+				h = (bit32.bxor(h, string.byte(text, i)) * 0x01000193) % 0x100000000
+			end
+			return h
+		end
+		return string.format("%08x%08x", sum(0x811C9DC5), sum(0x050C5D1F))
+	end
+
 	local function upper(text: string): string
 		return (string.gsub(string.upper(text), "\195([\160-\182\184-\190])", function(c)
 			return "\195" .. string.char(string.byte(c) - 32)
@@ -1354,12 +1412,31 @@ do
 			before, middle, after = before .. open, inner, close .. after
 		end
 		local first, last = string.find(middle, "%a"), string.find(middle, "%a%A*$")
+		if not options and next(own) then
+			local numbers = {}
+			local masked = string.gsub(string.gsub(middle, "#", "\1"), "%d+", "#")
+			local digits = string.gmatch(middle, "%d+")
+			masked = string.gsub(masked, "[#\1]", function(c)
+				table.insert(numbers, if c == "#" then digits() else "#")
+				return "#"
+			end)
+			local head, core, tail = split((string.gsub(masked, "%s+", " ")))
+			local word = head and own[string.lower(core)]
+			if word then
+				if #core > 3 and core == string.upper(core) and core ~= string.lower(core) then word = upper(word) end
+				local i = 0
+				return before .. string.gsub(head .. word .. tail, "#", function()
+					i += 1
+					return numbers[i] or "#"
+				end) .. after
+			end
+		end
 		if not first or not last then return text end
 		local head, core, tail = string.sub(middle, 1, first - 1), string.sub(middle, first, last), string.sub(middle, last + 1)
 		local key = string.lower((string.gsub(core, "%s+", " ")))
 		local word = pack.words[key]
 		if type(word) ~= "string" or (options and not pack.options[key]) or not plain(head .. tail) then return text end
-		if #core > 3 and core == string.upper(core) then word = upper(word) end
+		if #core > 3 and core == string.upper(core) and core ~= string.lower(core) then word = upper(word) end
 		return before .. head .. word .. tail .. after
 	end
 
@@ -1522,6 +1599,49 @@ do
 		return found
 	end
 
+	-- The script's own pack: the copy kept on this device, and once a day SIA's, by the same request
+	-- SIA's client uses. A copy past its day is used as it is, and the new one is for the next run.
+	local function loadOwn(id: string): any
+		local title = titleKey(sia:_title())
+		local folder = RayfieldFolder .. "/Locale/" .. id
+		local path = folder .. "/" .. title .. ".json"
+		local function read(body: any): any
+			local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
+			if not ok or type(data) ~= "table" then return nil end
+			local words = {}
+			if data.language == id and type(data.words) == "table" then
+				for key, word in data.words do
+					if type(key) == "string" and type(word) == "string" and #word < 200 and not string.find(word, "[<>]") then words[key] = word end
+				end
+			end
+			return words
+		end
+		local _, saved = pcall(function() return isfile(path) and readfile(path) end)
+		local at, kept = string.match(if type(saved) == "string" then saved else "", "^(%d+)\n(.*)$")
+		local words = kept and read(kept)
+		local age = os.time() - (tonumber(at) or 0)
+		if words and age >= 0 and age < 86400 then return words end
+		local function fetch(): any
+			local ok, res = pcall(sia._request, { Url = "https://sia.sirius.menu/v1/menu/" .. id .. "/" .. title, Method = "GET" })
+			if not ok or type(res) ~= "table" or (res.StatusCode ~= 200 and res.StatusCode ~= 404) then return nil end
+			-- 404 is a script without a pack, kept for a day like any other answer
+			local body = if res.StatusCode == 200 then res.Body else "{}"
+			local found = read(body)
+			if found then
+				ensureFolder(RayfieldFolder)
+				ensureFolder(RayfieldFolder .. "/Locale")
+				ensureFolder(folder)
+				pcall(writefile, path, os.time() .. "\n" .. body)
+			end
+			return found
+		end
+		if words then
+			task.spawn(fetch)
+			return words
+		end
+		return fetch()
+	end
+
 	-- Decides whether this player's menus are translated, off to the side as the window opens.
 	-- Any failure leaves the menu as it was written.
 	function Lang.start(Settings: any)
@@ -1540,16 +1660,29 @@ do
 		local started = os.clock()
 		task.spawn(function()
 			local id = language
+			while not (sia and sia._config) and siaState ~= "off" and os.clock() - started <= WAIT do
+				task.wait(0.1)
+			end
+			local config = sia and sia._config
 			if choice == nil then
-				while not (sia and sia._config) do
-					if siaState == "off" or os.clock() - started > WAIT then return stop() end
-					task.wait(0.1)
-				end
+				if not config then return stop() end
 				local share, languages = tonumber(sia._config.lang), sia._config.langs
 				if not share or type(languages) ~= "table" or not table.find(languages, id) or bucket(player.UserId) >= share then return stop() end
 			end
+			local menu, menuDone = nil, not (config and (config.langMenus == true or choice ~= nil))
+			if not menuDone then
+				task.spawn(function()
+					local ok, words = pcall(loadOwn, id)
+					menu, menuDone = if ok then words else nil, true
+				end)
+			end
 			local found = loadPack(id)
+			while not menuDone and os.clock() - started <= WAIT do
+				task.wait(0.1)
+			end
+			if not found and menu and next(menu) then found = { words = {}, options = {} } end
 			if not found or rayfieldDestroyed or os.clock() - started > WAIT then return stop() end
+			own = menu or {}
 			local _, wanted = pcall(function()
 				return HttpService:JSONDecode(readfile(RayfieldFolder .. "/settings" .. ConfigurationExtension)).General.translateMenus.Value
 			end)
@@ -1560,6 +1693,7 @@ do
 			if wanted ~= false then
 				Lang.turn(true)
 				siaCall("track", "lang_shown")
+				if next(own) then siaCall("track", "lang_menu") end
 			end
 			for _, fn in waiting do
 				task.spawn(fn)
