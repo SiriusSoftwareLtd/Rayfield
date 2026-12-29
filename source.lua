@@ -43,7 +43,7 @@ end
 -- Remote modules are fetched from a fixed commit rather than a branch, so what runs is exactly what
 -- was reviewed and a push to a branch can't change it under every running script. Bump this to
 -- ship a new version of one of them.
-local RAYFIELD_COMMIT = "6a1ca6555e889d5f5a591b05182598c1978e460f" -- SiriusSoftwareLtd/Rayfield: icons.lua, sia.lua, scriptsearch.lua
+local RAYFIELD_COMMIT = "37a5463dfcf172670c97999ec7f26e63ae678299" -- SiriusSoftwareLtd/Rayfield: icons.lua, sia.lua, scriptsearch.lua, locale/
 local RAYFIELD_RAW = "https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/" .. RAYFIELD_COMMIT .. "/"
 
 -- Services
@@ -145,6 +145,7 @@ local ConfigurationFolder = RayfieldFolder.."/Configurations"
 local ConfigurationExtension = ".rfld"
 local settingsTable = {
 	General = {
+		translateMenus = {Type = 'translate', Value = true, Name = 'Translate menus'}, -- shown only to players with a translated menu
 		-- if needs be in order just make getSetting(name)
 		rayfieldOpen = {Type = 'bind', Value = 'K', Name = 'Rayfield Keybind'},
 		-- buildwarnings
@@ -1295,6 +1296,279 @@ local function makeDraggable(object, dragObject, enableTaptic, tapticOffset)
 end
 
 
+-- Menu translation. A player whose Roblox is set to a language with a pack (locale/*.json, at the
+-- pinned commit) sees the common labels in it; everything else stays as the script wrote it. Only
+-- text on screen changes: names, flags, saved settings and what callbacks get are the originals.
+-- The developer turns it off with DisableTranslation in the window settings, the player in Rayfield
+-- Settings or with getgenv().RAYFIELD_TRANSLATE = false (true turns it on, "es" picks a language).
+-- Otherwise it is an A/B: SIA's config says what share of players get it ("lang", 0 for none) and
+-- in which languages ("langs"). SIA's worker works out the same bucket (sia worker/src/lang.ts).
+local Lang = {}
+do
+	local PACKS = { es = "es", ["es-es"] = "es", ["es-mx"] = "es", ["pt-br"] = "pt-br" }
+	local WAIT = 15 -- seconds from the window's start; a pack that comes later is kept for the next run
+
+	local language = nil -- the player's pack, nil when there is none
+	local pack = nil -- set once the pack is here and this player gets it
+	local on = false
+	local entries = {} -- label -> { property, source, shown, after }
+	local refreshers = {}
+	local waiting = {} -- run once the pack is ready
+	local firstTime = false
+
+	-- Which of 10,000 places a player has. Not the search button's sum with another prefix: that
+	-- only shifts every player by the same amount, which would tie the two tests together.
+	local function bucket(userId: number): number
+		local h = 7
+		for _, b in { string.byte(tostring(userId) .. ":rf-lang", 1, -1) } do
+			h = (h * 48271 + b) % 2147483647
+		end
+		return (h % 10000) / 10000
+	end
+
+	-- Emoji, digits and punctuation round a label are kept. A letter that isn't English means the
+	-- creator wrote in another language, and the text is left alone.
+	local function plain(text: string): boolean
+		for _, c in utf8.codes(text) do
+			if not (c < 0xC0 or c == 0xD7 or (c >= 0x2000 and c < 0x2C00) or (c >= 0x3000 and c < 0x3040)
+				or (c >= 0xE000 and c < 0xF900) or (c >= 0xFE00 and c < 0xFE10) or c >= 0x1F000) then
+				return false
+			end
+		end
+		return true
+	end
+
+	local function upper(text: string): string
+		return (string.gsub(string.upper(text), "\195([\160-\182\184-\190])", function(c)
+			return "\195" .. string.char(string.byte(c) - 32)
+		end))
+	end
+
+	local function translate(text: string, options: boolean?): string
+		if #text > 160 then return text end
+		local before, middle, after = "", text, ""
+		while true do -- rich text round the whole label
+			local open, rest = string.match(middle, "^(%s*<[^<>/]+>)(.*)$")
+			local inner, close = string.match(rest or "", "^(.*)(</[^<>]+>%s*)$")
+			if not inner then break end
+			before, middle, after = before .. open, inner, close .. after
+		end
+		local first, last = string.find(middle, "%a"), string.find(middle, "%a%A*$")
+		if not first or not last then return text end
+		local head, core, tail = string.sub(middle, 1, first - 1), string.sub(middle, first, last), string.sub(middle, last + 1)
+		local key = string.lower((string.gsub(core, "%s+", " ")))
+		local word = pack.words[key]
+		if type(word) ~= "string" or (options and not pack.options[key]) or not plain(head .. tail) then return text end
+		if #core > 3 and core == string.upper(core) then word = upper(word) end
+		return before .. head .. word .. tail .. after
+	end
+
+	local function resolve(text: any, options: boolean?): any
+		if not on or type(text) ~= "string" then return text end
+		local ok, result = pcall(translate, text, options)
+		return if ok then result else text
+	end
+
+	-- A translation wider than its row goes back to the original.
+	local unchecked = {}
+	local function checkWidths()
+		local labels = unchecked
+		unchecked = {}
+		for label, entry in labels do
+			pcall(function()
+				if entry.shown ~= entry.source and label.Text == entry.shown and not label.TextWrapped
+					and label.AbsoluteSize.X > 0 and label.TextBounds.X > label.AbsoluteSize.X then
+					entry.shown = entry.source
+					label.Text = entry.source
+				end
+			end)
+		end
+	end
+
+	local function show(object: any, entry: any)
+		local text = resolve(entry.source)
+		entry.shown = text
+		object[entry.property] = text
+		if text ~= entry.source and not entry.after and entry.property == "Text" then
+			if next(unchecked) == nil then task.defer(checkWidths) end
+			unchecked[object] = entry
+		end
+	end
+
+	local function assign(object: any, property: string, source: any, after: (() -> ())?)
+		if not language or type(source) ~= "string" then
+			entries[object] = nil
+			object[property] = source
+			return
+		end
+		local entry = { property = property, source = source, after = after or (entries[object] and entries[object].after) }
+		entries[object] = entry
+		show(object, entry)
+	end
+
+	-- Sets a label's text, now and whenever the language changes. after() runs on a change, for a
+	-- label something is sized by.
+	function Lang.set(label: any, source: any, after: (() -> ())?)
+		assign(label, "Text", source, after)
+	end
+
+	function Lang.placeholder(box: any, source: any, after: (() -> ())?)
+		assign(box, "PlaceholderText", source, after)
+	end
+
+	-- For text that isn't kept, like a notification's.
+	function Lang.t(source: any): any
+		return resolve(source)
+	end
+
+	-- A dropdown's option as shown. Options are often names of players and things in the game, so
+	-- only a few words are translated, and never one that is a player's name.
+	function Lang.option(source: any): any
+		local text = resolve(source, true)
+		if text == source then return source end
+		local ok, named = pcall(function()
+			local name = string.lower(source)
+			for _, player in Players:GetPlayers() do
+				if string.lower(player.Name) == name or string.lower(player.DisplayName) == name then return true end
+			end
+			return false
+		end)
+		return if ok and not named then text else source
+	end
+
+	-- Runs fn whenever the language changes.
+	function Lang.changed(fn: () -> ())
+		if language then table.insert(refreshers, fn) end
+	end
+
+	-- Whether the search bar's text is in what the player sees, as well as in the original name.
+	function Lang.finds(element: any, query: string): boolean
+		if not on then return false end
+		local title = element:FindFirstChild("Title")
+		local entry = title and entries[title]
+		return entry ~= nil and string.find(string.lower(entry.shown), query, 1, true) ~= nil
+	end
+
+	local function refresh()
+		for object, entry in entries do
+			pcall(function()
+				-- text something else has changed since is not ours to put back
+				if object[entry.property] ~= entry.shown then return end
+				show(object, entry)
+				if entry.after then entry.after() end
+			end)
+		end
+		for _, fn in refreshers do
+			pcall(fn)
+		end
+	end
+
+	function Lang.turn(value: boolean)
+		if not pack or on == value then return end
+		on = value
+		refresh()
+	end
+
+	-- Runs fn once this player has a pack, which may be never.
+	function Lang.ready(fn: () -> ())
+		if pack then
+			fn()
+		elseif language then
+			table.insert(waiting, fn)
+		end
+	end
+
+	-- Said once, the first time a menu is translated on this device.
+	function Lang.notice()
+		if not on or not firstTime then return end
+		firstTime = false
+		RayfieldLibrary:Notify({
+			Title = "Menu in English",
+			Content = "To go back to English, turn off Translate menus in Rayfield Settings.",
+			Duration = 9,
+			Image = 4483362748,
+		})
+	end
+
+	local function stop()
+		language, entries, refreshers, waiting = nil, {}, {}, {}
+	end
+
+	-- The pack, from the file kept by an earlier run of this release or from GitHub.
+	local function loadPack(id: string): any
+		local path = RayfieldFolder .. "/Locale/" .. id .. ".json"
+		local stamp = RAYFIELD_COMMIT .. "\n"
+		local function read(body: any): any
+			if type(body) ~= "string" then return nil end
+			local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
+			if not ok or type(data) ~= "table" or data.language ~= id or type(data.words) ~= "table" or type(data.options) ~= "table" then return nil end
+			local options = {}
+			for _, key in data.options do options[key] = true end
+			return { words = data.words, options = options }
+		end
+		local _, saved = pcall(function() return isfile(path) and readfile(path) end)
+		firstTime = not (type(saved) == "string" and #saved > 0)
+		if not firstTime and string.sub(saved, 1, #stamp) == stamp then
+			local found = read(string.sub(saved, #stamp + 1))
+			if found then return found end
+		end
+		local fetched, body = pcall((game :: any).HttpGet, game, RAYFIELD_RAW .. "locale/" .. id .. ".json")
+		local found = if fetched then read(body) else nil
+		if found then
+			ensureFolder(RayfieldFolder)
+			ensureFolder(RayfieldFolder .. "/Locale")
+			pcall(writefile, path, stamp .. body)
+		end
+		return found
+	end
+
+	-- Decides whether this player's menus are translated, off to the side as the window opens.
+	-- Any failure leaves the menu as it was written.
+	function Lang.start(Settings: any)
+		if pack or language then return end
+		if Settings.DisableTranslation or secureMode or useStudio or requestsDisabled then return end
+		-- Without files there is no settings page, so no switch back to English.
+		if not (writefile and isfile and readfile and isfolder and makefolder) then return end
+		local okChoice, choice = pcall(function() return getgenv().RAYFIELD_TRANSLATE end)
+		if not okChoice then choice = nil end
+		if choice == false then return end
+		local player = Players.LocalPlayer
+		local okLocale, locale = pcall(function() return string.lower(if type(choice) == "string" then choice else player.LocaleId) end)
+		language = okLocale and PACKS[locale] or nil
+		if not language then return end
+
+		local started = os.clock()
+		task.spawn(function()
+			local id = language
+			if choice == nil then
+				while not (sia and sia._config) do
+					if siaState == "off" or os.clock() - started > WAIT then return stop() end
+					task.wait(0.1)
+				end
+				local share, languages = tonumber(sia._config.lang), sia._config.langs
+				if not share or type(languages) ~= "table" or not table.find(languages, id) or bucket(player.UserId) >= share then return stop() end
+			end
+			local found = loadPack(id)
+			if not found or rayfieldDestroyed or os.clock() - started > WAIT then return stop() end
+			local _, wanted = pcall(function()
+				return HttpService:JSONDecode(readfile(RayfieldFolder .. "/settings" .. ConfigurationExtension)).General.translateMenus.Value
+			end)
+			pack = found
+			-- Keeps Roblox from collecting the labels for the game's own translation table, or
+			-- translating them a second time.
+			pcall(function() Rayfield.AutoLocalize = false end)
+			if wanted ~= false then
+				Lang.turn(true)
+				siaCall("track", "lang_shown")
+			end
+			for _, fn in waiting do
+				task.spawn(fn)
+			end
+			waiting = {}
+		end)
+	end
+end
+
 local function PackColor(Color)
 	return {R = Color.R * 255, G = Color.G * 255, B = Color.B * 255}
 end    
@@ -1418,8 +1692,8 @@ function RayfieldLibrary:Notify(data) -- action e.g open messages
 		newNotification.Visible = false
 
 		-- Set Data
-		newNotification.Title.Text = data.Title or "Unknown Title"
-		newNotification.Description.Text = data.Content or "Unknown Content"
+		newNotification.Title.Text = Lang.t(data.Title) or "Unknown Title"
+		newNotification.Description.Text = Lang.t(data.Content) or "Unknown Content"
 
 		if data.Image then
 			local img, rectOffset, rectSize = resolveIcon(data.Image)
@@ -1545,7 +1819,7 @@ local function closeSearch()
 	for _, tabbtn in ipairs(TabList:GetChildren()) do
 		if tabbtn.ClassName == "Frame" and tabbtn.Name ~= "Placeholder" then
 			tabbtn.Interact.Visible = true
-			if tostring(Elements.UIPageLayout.CurrentPage) == tabbtn.Title.Text then
+			if tostring(Elements.UIPageLayout.CurrentPage) == tabbtn.Name then
 				TweenService:Create(tabbtn, TweenInfo.new(0.3, Enum.EasingStyle.Exponential), {BackgroundTransparency = 0}):Play()
 				TweenService:Create(tabbtn.Image, TweenInfo.new(0.3, Enum.EasingStyle.Exponential), {ImageTransparency = 0}):Play()
 				TweenService:Create(tabbtn.Title, TweenInfo.new(0.3, Enum.EasingStyle.Exponential), {TextTransparency = 0}):Play()
@@ -1599,7 +1873,7 @@ local function setTabButtonsVisible(show)
 	for _, tabbtn in ipairs(TabList:GetChildren()) do
 		if tabbtn.ClassName == "Frame" and tabbtn.Name ~= "Placeholder" then
 			if show then
-				if tostring(Elements.UIPageLayout.CurrentPage) == tabbtn.Title.Text then
+				if tostring(Elements.UIPageLayout.CurrentPage) == tabbtn.Name then
 					TweenService:Create(tabbtn, TweenInfo.new(0.3, Enum.EasingStyle.Exponential), {BackgroundTransparency = 0}):Play()
 					TweenService:Create(tabbtn.Image, TweenInfo.new(0.3, Enum.EasingStyle.Exponential), {ImageTransparency = 0}):Play()
 					TweenService:Create(tabbtn.Title, TweenInfo.new(0.3, Enum.EasingStyle.Exponential), {TextTransparency = 0}):Play()
@@ -1638,7 +1912,7 @@ local function Hide(notify: boolean?)
 		if useMobilePrompt then 
 			RayfieldLibrary:Notify({Title = "Interface Hidden", Content = "The interface has been hidden, you can unhide the interface by tapping 'Show'.", Duration = 7, Image = 4400697855})
 		else
-			RayfieldLibrary:Notify({Title = "Interface Hidden", Content = "The interface has been hidden, you can unhide the interface by tapping " .. tostring(getSetting("General", "rayfieldOpen")) .. ".", Duration = 7, Image = 4400697855})
+			RayfieldLibrary:Notify({Title = "Interface Hidden", Content = Lang.t("The interface has been hidden, you can unhide the interface by tapping") .. " " .. tostring(getSetting("General", "rayfieldOpen")) .. ".", Duration = 7, Image = 4400697855})
 		end
 	end
 
@@ -1879,6 +2153,22 @@ local function createSettings(window)
 						updateSetting(categoryName, settingName, Value)
 					end,
 				})
+			elseif setting.Type == 'translate' then
+				Lang.ready(function()
+					setting.Element = newTab:CreateToggle({
+						Name = setting.Name,
+						CurrentValue = setting.Value,
+						Ext = true,
+						Callback = function(Value)
+							if settingsInitialized and Value ~= setting.Value then
+								siaCall("track", if Value then "lang_on" else "lang_off")
+							end
+							updateSetting(categoryName, settingName, Value)
+							Lang.turn(Value)
+						end,
+					})
+					Lang.notice()
+				end)
 			end
 		end
 	end
@@ -2068,6 +2358,8 @@ function RayfieldLibrary:CreateWindow(Settings)
 		theme = if type(Settings.Theme) == "string" then Settings.Theme elseif Settings.Theme then "Custom" else "Default",
 	})
 
+	pcall(Lang.start, Settings)
+
 	local Passthrough = false
 	Topbar.Title.Text = Settings.Name
 
@@ -2082,7 +2374,11 @@ function RayfieldLibrary:CreateWindow(Settings)
 
 	if Settings.ShowText then
 		MPrompt.Title.Text = 'Show '..Settings.ShowText
+		Lang.changed(function() MPrompt.Title.Text = Lang.t('Show')..' '..Settings.ShowText end)
+	elseif MPrompt then
+		Lang.set(MPrompt.Title, MPrompt.Title.Text)
 	end
+	Lang.placeholder(Main.Search.Input, Main.Search.Input.PlaceholderText)
 
 	LoadingFrame.Version.TextTransparency = 1
 	LoadingFrame.Title.Text = Settings.LoadingTitle or "Rayfield"
@@ -2483,7 +2779,9 @@ function RayfieldLibrary:CreateWindow(Settings)
 		local SDone = false
 		local TabButton = TabList.Template:Clone()
 		TabButton.Name = Name
-		TabButton.Title.Text = Name
+		Lang.set(TabButton.Title, Name, function()
+			TabButton.Size = UDim2.new(0, TabButton.Title.TextBounds.X + (if Image and Image ~= 0 then 52 else 30), 0, 30)
+		end)
 		TabButton.Parent = TabList
 		TabButton.Title.TextWrapped = false
 		TabButton.Size = UDim2.new(0, TabButton.Title.TextBounds.X + 30, 0, 30)
@@ -2605,7 +2903,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 
 			local Button = Elements.Template.Button:Clone()
 			Button.Name = ButtonSettings.Name
-			Button.Title.Text = ButtonSettings.Name
+			Lang.set(Button.Title, ButtonSettings.Name)
 			Button.Visible = true
 			Button.Parent = TabPage
 
@@ -2634,7 +2932,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 					print("Rayfield | "..ButtonSettings.Name.." Callback Error " ..tostring(Response))
 					warn('Check docs.sirius.menu for help with Rayfield specific development.')
 					task.wait(0.5)
-					Button.Title.Text = ButtonSettings.Name
+					Lang.set(Button.Title, ButtonSettings.Name)
 					TweenService:Create(Button, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackground}):Play()
 					TweenService:Create(Button.ElementIndicator, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {TextTransparency = 0.9}):Play()
 					TweenService:Create(Button.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
@@ -2663,7 +2961,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 			end)
 
 			function ButtonValue:Set(NewButton)
-				Button.Title.Text = NewButton
+				Lang.set(Button.Title, NewButton)
 				Button.Name = NewButton
 			end
 
@@ -2681,7 +2979,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 			local Slider = ColorPicker.ColorSlider
 			ColorPicker.ClipsDescendants = true
 			ColorPicker.Name = ColorPickerSettings.Name
-			ColorPicker.Title.Text = ColorPickerSettings.Name
+			Lang.set(ColorPicker.Title, ColorPickerSettings.Name)
 			ColorPicker.Visible = true
 			ColorPicker.Parent = TabPage
 			ColorPicker.Size = UDim2.new(1, -10, 0, 45)
@@ -2965,7 +3263,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 			end
 
 			local Section = Elements.Template.SectionTitle:Clone()
-			Section.Title.Text = SectionName
+			Lang.set(Section.Title, SectionName)
 			Section.Visible = true
 			Section.Parent = TabPage
 
@@ -2973,7 +3271,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 			TweenService:Create(Section.Title, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {TextTransparency = 0.4}):Play()
 
 			function SectionValue:Set(NewSection)
-				Section.Title.Text = NewSection
+				Lang.set(Section.Title, NewSection)
 			end
 
 			SDone = true
@@ -3005,7 +3303,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 			local LabelValue = {}
 
 			local Label = Elements.Template.Label:Clone()
-			Label.Title.Text = LabelText
+			Lang.set(Label.Title, LabelText)
 			Label.Visible = true
 			Label.Parent = TabPage
 
@@ -3042,7 +3340,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 			TweenService:Create(Label.Title, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {TextTransparency = Color and 0.2 or 0}):Play()
 
 			function LabelValue:Set(NewLabel, Icon, Color)
-				Label.Title.Text = NewLabel
+				Lang.set(Label.Title, NewLabel)
 
 				if Color then
 					Label.BackgroundColor3 = Color or SelectedTheme.SecondaryElementBackground
@@ -3075,8 +3373,8 @@ function RayfieldLibrary:CreateWindow(Settings)
 			local ParagraphValue = {}
 
 			local Paragraph = Elements.Template.Paragraph:Clone()
-			Paragraph.Title.Text = ParagraphSettings.Title
-			Paragraph.Content.Text = ParagraphSettings.Content
+			Lang.set(Paragraph.Title, ParagraphSettings.Title)
+			Lang.set(Paragraph.Content, ParagraphSettings.Content)
 			Paragraph.Visible = true
 			Paragraph.Parent = TabPage
 
@@ -3094,8 +3392,8 @@ function RayfieldLibrary:CreateWindow(Settings)
 			TweenService:Create(Paragraph.Content, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {TextTransparency = 0}):Play()	
 
 			function ParagraphValue:Set(NewParagraphSettings)
-				Paragraph.Title.Text = NewParagraphSettings.Title
-				Paragraph.Content.Text = NewParagraphSettings.Content
+				Lang.set(Paragraph.Title, NewParagraphSettings.Title)
+				Lang.set(Paragraph.Content, NewParagraphSettings.Content)
 			end
 
 			Rayfield.Main:GetPropertyChangedSignal('BackgroundColor3'):Connect(function()
@@ -3111,7 +3409,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 			local siaHandle = siaElement("input", InputSettings.Name, siaTab)
 			local Input = Elements.Template.Input:Clone()
 			Input.Name = InputSettings.Name
-			Input.Title.Text = InputSettings.Name
+			Lang.set(Input.Title, InputSettings.Name)
 			Input.Visible = true
 			Input.Parent = TabPage
 
@@ -3128,7 +3426,11 @@ function RayfieldLibrary:CreateWindow(Settings)
 			TweenService:Create(Input.UIStroke, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
 			TweenService:Create(Input.Title, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {TextTransparency = 0}):Play()	
 
-			Input.InputFrame.InputBox.PlaceholderText = InputSettings.PlaceholderText
+			Lang.placeholder(Input.InputFrame.InputBox, InputSettings.PlaceholderText, function()
+				if Input.InputFrame.InputBox.Text == "" then
+					Input.InputFrame.Size = UDim2.new(0, Input.InputFrame.InputBox.TextBounds.X + 24, 0, 30)
+				end
+			end)
 			Input.InputFrame.Size = UDim2.new(0, Input.InputFrame.InputBox.TextBounds.X + 24, 0, 30)
 
 			Input.InputFrame.InputBox.FocusLost:Connect(function()
@@ -3151,7 +3453,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 					print("Rayfield | "..InputSettings.Name.." Callback Error " ..tostring(Response))
 					warn('Check docs.sirius.menu for help with Rayfield specific development.')
 					task.wait(0.5)
-					Input.Title.Text = InputSettings.Name
+					Lang.set(Input.Title, InputSettings.Name)
 					TweenService:Create(Input, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackground}):Play()
 					TweenService:Create(Input.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
 				end
@@ -3209,7 +3511,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 			else
 				Dropdown.Name = DropdownSettings.Name
 			end
-			Dropdown.Title.Text = DropdownSettings.Name
+			Lang.set(Dropdown.Title, DropdownSettings.Name)
 			Dropdown.Visible = true
 			Dropdown.Parent = TabPage
 
@@ -3228,18 +3530,18 @@ function RayfieldLibrary:CreateWindow(Settings)
 			if DropdownSettings.MultipleOptions then
 				if DropdownSettings.CurrentOption and type(DropdownSettings.CurrentOption) == "table" then
 					if #DropdownSettings.CurrentOption == 1 then
-						Dropdown.Selected.Text = DropdownSettings.CurrentOption[1]
+						Dropdown.Selected.Text = Lang.option(DropdownSettings.CurrentOption[1])
 					elseif #DropdownSettings.CurrentOption == 0 then
-						Dropdown.Selected.Text = "None"
+						Dropdown.Selected.Text = Lang.option("None")
 					else
-						Dropdown.Selected.Text = "Various"
+						Dropdown.Selected.Text = Lang.option("Various")
 					end
 				else
 					DropdownSettings.CurrentOption = {}
-					Dropdown.Selected.Text = "None"
+					Dropdown.Selected.Text = Lang.option("None")
 				end
 			else
-				Dropdown.Selected.Text = DropdownSettings.CurrentOption[1] or "None"
+				Dropdown.Selected.Text = Lang.option(DropdownSettings.CurrentOption[1] or "None")
 			end
 
 			Dropdown.Toggle.ImageColor3 = SelectedTheme.TextColor
@@ -3292,7 +3594,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 					TweenService:Create(Dropdown.Toggle, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {Rotation = 0}):Play()	
 					for _, DropdownOpt in ipairs(Dropdown.List:GetChildren()) do
 						if DropdownOpt.ClassName == "Frame" and DropdownOpt.Name ~= "Placeholder" then
-							if DropdownOpt.Name ~= Dropdown.Selected.Text then
+							if Lang.option(DropdownOpt.Name) ~= Dropdown.Selected.Text then
 								TweenService:Create(DropdownOpt.UIStroke, TweenInfo.new(0.3, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
 							end
 							TweenService:Create(DropdownOpt, TweenInfo.new(0.3, Enum.EasingStyle.Exponential), {BackgroundTransparency = 0}):Play()
@@ -3316,7 +3618,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 				for _, Option in ipairs(DropdownSettings.Options) do
 					local DropdownOption = Elements.Template.Dropdown.List.Template:Clone()
 					DropdownOption.Name = Option
-					DropdownOption.Title.Text = Option
+					DropdownOption.Title.Text = Lang.option(Option)
 					DropdownOption.Parent = Dropdown.List
 					DropdownOption.Visible = true
 
@@ -3346,14 +3648,14 @@ function RayfieldLibrary:CreateWindow(Settings)
 							table.remove(DropdownSettings.CurrentOption, table.find(DropdownSettings.CurrentOption, Option))
 							if DropdownSettings.MultipleOptions then
 								if #DropdownSettings.CurrentOption == 1 then
-									Dropdown.Selected.Text = DropdownSettings.CurrentOption[1]
+									Dropdown.Selected.Text = Lang.option(DropdownSettings.CurrentOption[1])
 								elseif #DropdownSettings.CurrentOption == 0 then
-									Dropdown.Selected.Text = "None"
+									Dropdown.Selected.Text = Lang.option("None")
 								else
-									Dropdown.Selected.Text = "Various"
+									Dropdown.Selected.Text = Lang.option("Various")
 								end
 							else
-								Dropdown.Selected.Text = DropdownSettings.CurrentOption[1]
+								Dropdown.Selected.Text = Lang.option(DropdownSettings.CurrentOption[1])
 							end
 						else
 							if not DropdownSettings.MultipleOptions then
@@ -3362,14 +3664,14 @@ function RayfieldLibrary:CreateWindow(Settings)
 							table.insert(DropdownSettings.CurrentOption, Option)
 							if DropdownSettings.MultipleOptions then
 								if #DropdownSettings.CurrentOption == 1 then
-									Dropdown.Selected.Text = DropdownSettings.CurrentOption[1]
+									Dropdown.Selected.Text = Lang.option(DropdownSettings.CurrentOption[1])
 								elseif #DropdownSettings.CurrentOption == 0 then
-									Dropdown.Selected.Text = "None"
+									Dropdown.Selected.Text = Lang.option("None")
 								else
-									Dropdown.Selected.Text = "Various"
+									Dropdown.Selected.Text = Lang.option("Various")
 								end
 							else
-								Dropdown.Selected.Text = DropdownSettings.CurrentOption[1]
+								Dropdown.Selected.Text = Lang.option(DropdownSettings.CurrentOption[1])
 							end
 							TweenService:Create(DropdownOption.UIStroke, TweenInfo.new(0.3, Enum.EasingStyle.Exponential), {Transparency = 1}):Play()
 							TweenService:Create(DropdownOption, TweenInfo.new(0.3, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.DropdownSelected}):Play()
@@ -3399,7 +3701,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 								print("Rayfield | "..DropdownSettings.Name.." Callback Error " ..tostring(Response))
 								warn('Check docs.sirius.menu for help with Rayfield specific development.')
 								task.wait(0.5)
-								Dropdown.Title.Text = DropdownSettings.Name
+								Lang.set(Dropdown.Title, DropdownSettings.Name)
 								TweenService:Create(Dropdown, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackground}):Play()
 								TweenService:Create(Dropdown.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
 							end
@@ -3437,6 +3739,15 @@ function RayfieldLibrary:CreateWindow(Settings)
 				end
 			end
 			SetDropdownOptions()
+			Lang.changed(function()
+				local chosen = DropdownSettings.CurrentOption
+				Dropdown.Selected.Text = Lang.option(if DropdownSettings.MultipleOptions and #chosen > 1 then "Various" else chosen[1] or "None")
+				for _, option in Dropdown.List:GetChildren() do
+					if option.ClassName == "Frame" and option.Name ~= "Placeholder" then
+						option.Title.Text = Lang.option(option.Name)
+					end
+				end
+			end)
 
 			for _, droption in ipairs(Dropdown.List:GetChildren()) do
 				if droption.ClassName == "Frame" and droption.Name ~= "Placeholder" then
@@ -3472,14 +3783,14 @@ function RayfieldLibrary:CreateWindow(Settings)
 
 				if DropdownSettings.MultipleOptions then
 					if #DropdownSettings.CurrentOption == 1 then
-						Dropdown.Selected.Text = DropdownSettings.CurrentOption[1]
+						Dropdown.Selected.Text = Lang.option(DropdownSettings.CurrentOption[1])
 					elseif #DropdownSettings.CurrentOption == 0 then
-						Dropdown.Selected.Text = "None"
+						Dropdown.Selected.Text = Lang.option("None")
 					else
-						Dropdown.Selected.Text = "Various"
+						Dropdown.Selected.Text = Lang.option("Various")
 					end
 				else
-					Dropdown.Selected.Text = DropdownSettings.CurrentOption[1]
+					Dropdown.Selected.Text = Lang.option(DropdownSettings.CurrentOption[1])
 				end
 
 
@@ -3493,7 +3804,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 					print("Rayfield | "..DropdownSettings.Name.." Callback Error " ..tostring(Response))
 					warn('Check docs.sirius.menu for help with Rayfield specific development.')
 					task.wait(0.5)
-					Dropdown.Title.Text = DropdownSettings.Name
+					Lang.set(Dropdown.Title, DropdownSettings.Name)
 					TweenService:Create(Dropdown, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackground}):Play()
 					TweenService:Create(Dropdown.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
 				end
@@ -3564,7 +3875,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 			local CheckingForKey = false
 			local Keybind = Elements.Template.Keybind:Clone()
 			Keybind.Name = KeybindSettings.Name
-			Keybind.Title.Text = KeybindSettings.Name
+			Lang.set(Keybind.Title, KeybindSettings.Name)
 			Keybind.Visible = true
 			Keybind.Parent = TabPage
 
@@ -3643,7 +3954,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 							print("Rayfield | "..KeybindSettings.Name.." Callback Error " ..tostring(Response))
 							warn('Check docs.sirius.menu for help with Rayfield specific development.')
 							task.wait(0.5)
-							Keybind.Title.Text = KeybindSettings.Name
+							Lang.set(Keybind.Title, KeybindSettings.Name)
 							TweenService:Create(Keybind, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackground}):Play()
 							TweenService:Create(Keybind.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
 						end
@@ -3703,7 +4014,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 
 			local Toggle = Elements.Template.Toggle:Clone()
 			Toggle.Name = ToggleSettings.Name
-			Toggle.Title.Text = ToggleSettings.Name
+			Lang.set(Toggle.Title, ToggleSettings.Name)
 			Toggle.Visible = true
 			Toggle.Parent = TabPage
 
@@ -3781,7 +4092,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 					print("Rayfield | "..ToggleSettings.Name.." Callback Error " ..tostring(Response))
 					warn('Check docs.sirius.menu for help with Rayfield specific development.')
 					task.wait(0.5)
-					Toggle.Title.Text = ToggleSettings.Name
+					Lang.set(Toggle.Title, ToggleSettings.Name)
 					TweenService:Create(Toggle, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackground}):Play()
 					TweenService:Create(Toggle.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
 				end
@@ -3833,7 +4144,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 					print("Rayfield | "..ToggleSettings.Name.." Callback Error " ..tostring(Response))
 					warn('Check docs.sirius.menu for help with Rayfield specific development.')
 					task.wait(0.5)
-					Toggle.Title.Text = ToggleSettings.Name
+					Lang.set(Toggle.Title, ToggleSettings.Name)
 					TweenService:Create(Toggle, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackground}):Play()
 					TweenService:Create(Toggle.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
 				end
@@ -3884,7 +4195,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 			siaSetState(siaHandle, siaPosition(SliderSettings.CurrentValue))
 			local Slider = Elements.Template.Slider:Clone()
 			Slider.Name = SliderSettings.Name
-			Slider.Title.Text = SliderSettings.Name
+			Lang.set(Slider.Title, SliderSettings.Name)
 			Slider.Visible = true
 			Slider.Parent = TabPage
 
@@ -3910,7 +4221,10 @@ function RayfieldLibrary:CreateWindow(Settings)
 			if not SliderSettings.Suffix then
 				Slider.Main.Information.Text = tostring(SliderSettings.CurrentValue)
 			else
-				Slider.Main.Information.Text = tostring(SliderSettings.CurrentValue) .. " " .. SliderSettings.Suffix
+				Slider.Main.Information.Text = tostring(SliderSettings.CurrentValue) .. " " .. Lang.t(SliderSettings.Suffix)
+				Lang.changed(function()
+					Slider.Main.Information.Text = tostring(SliderSettings.CurrentValue) .. " " .. Lang.t(SliderSettings.Suffix)
+				end)
 			end
 
 			Slider.MouseEnter:Connect(function()
@@ -3973,7 +4287,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 						if not SliderSettings.Suffix then
 							Slider.Main.Information.Text = tostring(NewValue)
 						else
-							Slider.Main.Information.Text = tostring(NewValue) .. " " .. SliderSettings.Suffix
+							Slider.Main.Information.Text = tostring(NewValue) .. " " .. Lang.t(SliderSettings.Suffix)
 						end
 
 						if SliderSettings.CurrentValue ~= NewValue then
@@ -3993,7 +4307,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 								print("Rayfield | "..SliderSettings.Name.." Callback Error " ..tostring(Response))
 								warn('Check docs.sirius.menu for help with Rayfield specific development.')
 								task.wait(0.5)
-								Slider.Title.Text = SliderSettings.Name
+								Lang.set(Slider.Title, SliderSettings.Name)
 								TweenService:Create(Slider, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackground}):Play()
 								TweenService:Create(Slider.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
 							end
@@ -4009,7 +4323,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 				local NewVal = math.clamp(NewVal, SliderSettings.Range[1], SliderSettings.Range[2])
 
 				TweenService:Create(Slider.Main.Progress, TweenInfo.new(0.45, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out), {Size = UDim2.new(0, Slider.Main.AbsoluteSize.X * ((NewVal - SliderSettings.Range[1]) / (SliderSettings.Range[2] - SliderSettings.Range[1])) > 5 and Slider.Main.AbsoluteSize.X * ((NewVal - SliderSettings.Range[1]) / (SliderSettings.Range[2] - SliderSettings.Range[1])) or 5, 1, 0)}):Play()
-				Slider.Main.Information.Text = tostring(NewVal) .. " " .. (SliderSettings.Suffix or "")
+				Slider.Main.Information.Text = tostring(NewVal) .. " " .. (Lang.t(SliderSettings.Suffix) or "")
 				siaSetState(siaHandle, siaPosition(NewVal))
 
 				SliderSettings.CurrentValue = NewVal
@@ -4029,7 +4343,7 @@ function RayfieldLibrary:CreateWindow(Settings)
 					print("Rayfield | "..SliderSettings.Name.." Callback Error " ..tostring(Response))
 					warn('Check docs.sirius.menu for help with Rayfield specific development.')
 					task.wait(0.5)
-					Slider.Title.Text = SliderSettings.Name
+					Lang.set(Slider.Title, SliderSettings.Name)
 					TweenService:Create(Slider, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackground}):Play()
 					TweenService:Create(Slider.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
 				end
@@ -4206,7 +4520,7 @@ Main.Search.Input:GetPropertyChangedSignal('Text'):Connect(function()
 			searchTitle.Parent = Elements.UIPageLayout.CurrentPage
 			searchTitle.Name = 'SearchTitle-fsefsefesfsefesfesfThanks'
 			searchTitle.LayoutOrder = -100
-			searchTitle.Title.Text = "Results from '"..Elements.UIPageLayout.CurrentPage.Name.."'"
+			searchTitle.Title.Text = Lang.t("Results from").." '"..Lang.t(Elements.UIPageLayout.CurrentPage.Name).."'"
 			searchTitle.Visible = true
 		end
 	else
@@ -4229,7 +4543,7 @@ Main.Search.Input:GetPropertyChangedSignal('Text'):Connect(function()
 				-- A divider the script hid stays hidden
 				element.Visible = not element:GetAttribute("Hidden")
 			else
-				if string.lower(element.Name):find(string.lower(Main.Search.Input.Text), 1, true) then
+				if string.lower(element.Name):find(string.lower(Main.Search.Input.Text), 1, true) or Lang.finds(element, string.lower(Main.Search.Input.Text)) then
 					element.Visible = true
 				else
 					element.Visible = false
