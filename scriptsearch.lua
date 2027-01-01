@@ -9749,7 +9749,7 @@ local closing=false
 
 local panelWidth=State.value(scope,DESIGN_WIDTH)
 local search=scriptSearch(context,{
-placeholder="Search RoScripts",
+placeholder="Search RoScripts.io",
 name="RoScripts",
 sites={"RoScripts"},
 credit="Scripts from roscripts.io",
