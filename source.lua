@@ -43,7 +43,7 @@ end
 -- Remote modules are fetched from a fixed commit rather than a branch, so what runs is exactly what
 -- was reviewed and a push to a branch can't change it under every running script. Bump this to
 -- ship a new version of one of them.
-local RAYFIELD_COMMIT = "37a5463dfcf172670c97999ec7f26e63ae678299" -- SiriusSoftwareLtd/Rayfield: icons.lua, sia.lua, scriptsearch.lua, locale/
+local RAYFIELD_COMMIT = "afa697380baa8c292e6130633ccb3e7b55fc6dff" -- SiriusSoftwareLtd/Rayfield: icons.lua, sia.lua, scriptsearch.lua, locale/
 local RAYFIELD_RAW = "https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/" .. RAYFIELD_COMMIT .. "/"
 
 -- Services
